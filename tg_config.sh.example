@@ -9,3 +9,5 @@ HELPER="$HOME/.claude/tg-integration/tg_sessions.py"
 TERMINAL_MODE="tab"
 # Какой терминал: "iterm" или "terminal"
 TERMINAL_APP="iterm"
+# Абсолютный путь к launcher Claude для новых и восстанавливаемых сессий. Пустое значение использует PATH.
+CLAUDE_LAUNCHER=""

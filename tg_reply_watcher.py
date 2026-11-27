@@ -788,6 +788,7 @@ def make_launch_spec(agent, session_name, project_dir, *, resume_session_id="", 
         model=model,
         effort=effort,
         resume_session_id=resume_session_id,
+        claude_launcher=_cfg.get("CLAUDE_LAUNCHER", ""),
     )
 
 
@@ -807,8 +808,12 @@ def spawn_agent_session(launch_spec, topic_id):
     Возвращает (pane_id, None) или (None, текст ошибки). Общий путь для
     /newstart и восстановления сессии после перезагрузки.
     """
+    try:
+        argv = build_launch_argv(launch_spec)
+    except ValueError as exc:
+        return None, f"❌ Не удалось создать сессию: {exc}"
     result = subprocess.run(
-        build_launch_argv(launch_spec),
+        argv,
         capture_output=True, text=True,
     )
     if result.returncode != 0:

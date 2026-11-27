@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from agent_runtime import (
     AgentKind,
@@ -48,6 +50,21 @@ class ParseNewStartArgsTests(unittest.TestCase):
 
 
 class BuildLaunchArgvTests(unittest.TestCase):
+    def test_pins_configured_launcher_for_new_and_resumed_sessions(self):
+        with TemporaryDirectory() as directory:
+            launcher = Path(directory) / "Claude Network" / "claude"
+            launcher.parent.mkdir()
+            launcher.touch(mode=0o700)
+            for session_id in ("", "abcd1234"):
+                spec = LaunchSpec(AgentKind.CLAUDE, "claude-1", "/tmp",
+                                  resume_session_id=session_id, claude_launcher=str(launcher))
+                args = build_launch_argv(spec)[7:]
+                self.assertEqual(args, [str(launcher), "--dangerously-skip-permissions"]
+                                 + (["--resume", session_id] if session_id else []))
+            launcher.unlink()
+            with self.assertRaisesRegex(ValueError, "CLAUDE_LAUNCHER"):
+                build_launch_argv(spec)
+
     def test_builds_claude_launch_without_shell(self):
         spec = LaunchSpec(
             agent=AgentKind.CLAUDE,

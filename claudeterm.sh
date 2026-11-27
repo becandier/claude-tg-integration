@@ -35,6 +35,12 @@ claudeterm() {
     esac
 
     local name="claude-$$"
+    local CLAUDE_LAUNCHER=""
+    source "$HOME/.claude/tg-integration/tg_config.sh" || return 1
+    if [[ -n "$CLAUDE_LAUNCHER" && ( "$CLAUDE_LAUNCHER" != /* || ! -f "$CLAUDE_LAUNCHER" || ! -x "$CLAUDE_LAUNCHER" ) ]]; then
+        echo "Проверьте абсолютный путь CLAUDE_LAUNCHER в tg_config.sh." >&2
+        return 1
+    fi
     local watcher="$HOME/.claude/tg-integration/tg_reply_watcher.py"
     local pidfile="/tmp/claude_tg_watcher.pid"
 
@@ -56,10 +62,9 @@ claudeterm() {
     fi
 
     tmux new-session -d -s "$name" -c "$project_dir" \
-        "claude --dangerously-skip-permissions; tmux wait-for -S $name-done"
+        /bin/sh -c '"$1" --dangerously-skip-permissions; tmux wait-for -S "$2-done"' sh "${CLAUDE_LAUNCHER:-claude}" "$name" || return 1
 
     # Отправляем стартовое сообщение в Telegram с маршрутизацией
-    source "$HOME/.claude/tg-integration/tg_config.sh"
     local project_name
     project_name="$(basename "$project_dir")"
     local pane_id

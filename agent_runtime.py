@@ -23,6 +23,7 @@ class LaunchSpec:
     notify_command: tuple[str, ...] = ()
     # Id сессии CLI для продолжения истории (восстановление после перезагрузки).
     resume_session_id: str = ""
+    claude_launcher: str = ""
 
 
 @dataclass(frozen=True)
@@ -306,7 +307,13 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
         "-c", spec.project_dir,
     ]
     if spec.agent is AgentKind.CLAUDE:
-        claude_argv = ["claude", "--dangerously-skip-permissions"]
+        if spec.claude_launcher and not (
+            os.path.isabs(spec.claude_launcher)
+            and os.path.isfile(spec.claude_launcher)
+            and os.access(spec.claude_launcher, os.X_OK)
+        ):
+            raise ValueError("CLAUDE_LAUNCHER должен указывать на исполняемый файл по абсолютному пути")
+        claude_argv = [spec.claude_launcher or "claude", "--dangerously-skip-permissions"]
         if spec.resume_session_id:
             claude_argv += ["--resume", spec.resume_session_id]
         if spec.model:
