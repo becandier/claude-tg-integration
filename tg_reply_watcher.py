@@ -12,6 +12,7 @@ Telegram Reply Watcher for Claude Code and Codex CLI (multi-session)
 import glob
 import json
 import hashlib
+import html
 import logging
 import os
 import re
@@ -1760,111 +1761,185 @@ def _switch_agy_native_model(pane_id, startup, target, *, use_default):
     return "⏳ Antigravity перезапущен, но CLI ещё не подтвердил выбранную модель."
 
 
+def _agy_picker_scope(pane_id, data, startup):
+    identity = [pane_id, data.get("pane_to_topic", {}).get(pane_id),
+                data.get("pane_to_project", {}).get(pane_id), startup.get("session")]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:12]
+
+
+def _agy_picker_rows(buttons, columns):
+    rows = []
+    for button in buttons:
+        # Long catalog names get the full button width on small phones.
+        if (not rows or len(rows[-1]) == columns or len(button["text"]) > 20
+                or len(rows[-1][0]["text"]) > 20):
+            rows.append([])
+        rows[-1].append(button)
+    return rows
+
+
+def _agy_picker_label(label, effort):
+    if not label:
+        return ""
+    if effort:
+        if label.lower().endswith(f" ({effort})"):
+            label = label[:-(len(effort) + 3)]
+        return f"{label} · {'XHigh' if effort == 'xhigh' else effort.title()}"
+    return label
+
+
+def _agy_picker(setting, scope, models, groups, group, current, summary, *, active, default_mode):
+    def button(label, action, token, checked=False):
+        return {"text": ("✓ " if checked else "") + label,
+                "callback_data": f"agy-{action}:{scope}:{token}"}
+
+    title = "Выбор модели"
+    keyboard = []
+    if group:
+        choices = groups[group]
+        title = choices[0].group_label
+        prompt = "Выбери уровень рассуждения." if all(c.effort for c in choices) else "Выбери вариант."
+        summary += "\n\n" + prompt
+        buttons = [button(c.option_label, "model", c.token, active and c.slug == current) for c in choices]
+        keyboard = _agy_picker_rows(buttons, 2 if len(buttons) == 4 else 3)
+    elif setting == "effort":
+        title = "Уровень рассуждения"
+        choices = agy_models.effort_variants(models, current)
+        buttons = [button(c.option_label, "effort", c.token, active and c.slug == current) for c in choices]
+        keyboard = _agy_picker_rows(buttons, 2 if len(buttons) == 4 else 3)
+        if models and not choices:
+            summary += ("\n\nДля этой модели нет отдельных уровней." if current else
+                        "\n\nВыбери модель, чтобы увидеть доступные уровни.")
+    else:
+        buttons = []
+        for key, choices in groups.items():
+            first = choices[0]
+            token = f"group.{key}" if len(choices) > 1 else first.token
+            checked = active and any(c.slug == current for c in choices)
+            label = first.group_label if len(choices) > 1 else _agy_picker_label(first.label, first.effort)
+            buttons.append(button(label, "model", token, checked))
+        keyboard = _agy_picker_rows(buttons, 2)
+        if models:
+            keyboard.append([button("По умолчанию в agy", "model", "default", default_mode)])
+        else:
+            keyboard.append([button("Обновить список", "model", "list")])
+    if group or setting == "effort":
+        keyboard.append([button("‹ Все модели", "model", "list")])
+    if not models:
+        summary += "\n\nНе удалось получить каталог моделей."
+    return f"<b>{html.escape(title)}</b>\n{html.escape(summary)}", keyboard
+
+
 def _agy_settings(pane_id, setting, arg, *, callback=False, show_models=False):
-    """Validate a Telegram choice against the catalog and return content to render."""
-    model, effort = tg_sessions.get_model_settings(pane_id)
+    """Validate terminal choices and render navigation without changing the session."""
     data = tg_sessions._load()
+    model = data.get("pane_to_model", {}).get(pane_id, "")
+    effort = data.get("pane_to_effort", {}).get(pane_id, "")
     startup = data.get("pane_to_startup", {}).get(pane_id, {})
     native = startup.get("native") is True
+    scope = _agy_picker_scope(pane_id, data, startup)
+    if callback and ":" in arg:
+        owner, arg = arg.split(":", 1)
+        if owner != scope:
+            return "Сессия в этом топике изменилась. Открой /model заново.", []
+
+    group = ""
+    if callback and setting == "model":
+        if arg == "list":
+            arg = ""
+        elif arg.startswith("group."):
+            group, arg = arg[6:], ""
+            if not group:
+                return "Список моделей изменился. Открой /model заново.", []
+
     use_default = setting == "model" and arg == "default"
     if use_default and not native:
         tg_sessions.save_model_settings(pane_id, "", "")
-        model, effort = "", ""
-        arg = ""
+        model, effort, arg = "", "", ""
     project_dir = data.get("pane_to_project", {}).get(pane_id) or None
     try:
         models, default = agy_models.model_catalog(cwd=project_dir)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.info("[Antigravity] Could not load model catalog: %s", exc)
-        if arg:
-            return "⚠️ Не удалось получить список моделей Antigravity", []
+        if arg or group:
+            return "Не удалось получить список моделей Antigravity.", []
         models, default = [], None
+    groups = agy_models.model_groups(models)
+    if group and group not in groups:
+        return "Список моделей изменился. Открой /model заново.", []
 
     status = tg_agy_status.native_status(pane_id) if native else {}
-    pending_startup = native and not startup.get("ready") and not (status.get("display_name") or status.get("model_id"))
+    reported = status.get("display_name") or status.get("model_id")
+    live = next((choice for choice in models if _agy_status_matches(status, choice)), None) if reported else None
+    pending_startup = native and not reported
+    configured = next((choice for choice in models if choice.slug == model), None)
     if native and not pending_startup:
-        active = next((choice for choice in models if _agy_status_matches(status, choice)), None)
-        if active:
-            model = active.slug
-    variant_model = model or (default.slug if pending_startup and default else "")
-    variants = agy_models.effort_variants(models, variant_model)
+        selected = live
+    else:
+        selected = configured or (default if not model else None)
+    current = selected.slug if selected else ""
+    variants = agy_models.effort_variants(models, current)
+
     if use_default and native:
         if not default:
-            return "⚠️ Не удалось определить модель CLI по умолчанию.", []
-        error = _switch_agy_native_model(pane_id, startup, default, use_default=True)
-        if error:
-            return error, []
-        status = tg_agy_status.native_status(pane_id)
-        model = default.slug
-        variants = agy_models.effort_variants(models, model)
+            return "Не удалось определить модель CLI по умолчанию.", []
+        target = default
     elif arg:
         choices = models if setting == "model" else variants
         if callback:
-            selected = next((choice for choice in choices if choice.token == arg), None)
+            target = next((choice for choice in choices if choice.token == arg), None)
         elif setting == "model":
-            selected = next((choice for choice in choices if choice.slug.lower() == arg), None)
+            target = next((choice for choice in choices if choice.slug.lower() == arg), None)
         else:
-            selected = next((choice for choice in choices if choice.effort == arg), None)
-        if not selected:
+            target = next((choice for choice in choices if choice.effort == arg), None)
+        if target is None:
             if setting == "model":
-                return "⚠️ Модель недоступна. Открой /model для актуального списка", []
+                return "Модель недоступна. Открой /model для актуального списка.", []
             if not variants:
-                return "⚠️ Выбери модель с уровнями reasoning через /model", []
-            available = " · ".join(choice.effort for choice in variants)
-            return f"⚠️ Уровень недоступен. Доступно: {available}", []
-        model, effort = selected.slug, selected.effort
-        if native:
-            error = _switch_agy_native_model(pane_id, startup, selected, use_default=False)
-            if error:
-                return error, []
-            status = tg_agy_status.native_status(pane_id)
-        else:
-            tg_sessions.save_model_settings(pane_id, model, effort)
-        variants = agy_models.effort_variants(models, model)
-
-    if native and not pending_startup:
-        effort = status.get("effort")
-        model_line = _agy_live_model_line(status)
+                return "Выбери модель с уровнями рассуждения через /model.", []
+            return "Доступные уровни для этой модели — " + " · ".join(c.effort for c in variants), []
     else:
-        if not model and default:
-            effort = default.effort
-        if pending_startup and model:
-            choice = next((choice for choice in models if choice.slug == model), None)
-            model_line = f"Сохранённая модель: {choice.label if choice else model}"
+        target = None
+
+    if target:
+        if native:
+            desired = ("", "") if use_default else (target.slug, target.effort)
+            if not (startup.get("ready") and live == target and (model, effort) == desired):
+                error = _switch_agy_native_model(pane_id, startup, target, use_default=use_default)
+                if error:
+                    return error, []
+            status = tg_agy_status.native_status(pane_id)
+            reported = status.get("display_name") or status.get("model_id")
+            selected = next((c for c in models if _agy_status_matches(status, c)), None)
+            current = selected.slug if selected else ""
+            pending_startup = not reported
+            model, effort = tg_sessions.get_model_settings(pane_id)
         else:
-            model_line = _agy_model_line(model, default)
-    text = f"🤖 {model_line}\n⚙️ Effort: {effort or ('не указан' if native else 'по умолчанию')}"
-    if pending_startup:
-        text += "\nCLI ещё не сообщил активную модель. Повторный выбор запускает CLI в этом топике, когда поле ввода и очередь пусты."
-    keyboard = []
-    if setting == "model" or show_models:
-        keyboard.append([{
-            "text": ("✅ " if (not native or pending_startup) and not model else "") + "По умолчанию",
-            "callback_data": "agy-model:default",
-        }])
-        keyboard.extend(
-            [{"text": (("✅ " if choice.slug == model else "") + choice.label)[:60],
-              "callback_data": f"agy-model:{choice.token}"}]
-            for choice in models
-        )
-    if variants:
-        buttons = [
-            {"text": ("✅ " if choice.slug == model else "") + choice.effort.title(),
-             "callback_data": f"agy-effort:{choice.token}"}
-            for choice in variants
-        ]
-        keyboard.extend(buttons[index:index + 3] for index in range(0, len(buttons), 3))
-    elif setting == "effort" and models:
-        text += "\nВыбери модель с уровнями reasoning через /model."
-    if not models:
-        text += "\n⚠️ Не удалось получить список моделей Antigravity"
-    return text, keyboard
+            model, effort = target.slug, target.effort
+            tg_sessions.save_model_settings(pane_id, model, effort)
+            selected, current = target, target.slug
+
+    if native and reported:
+        label = status.get("display_name") or (selected.label if selected else reported)
+        summary = "Сейчас в топике · " + _agy_picker_label(label, status.get("effort"))
+    else:
+        label = _agy_picker_label(selected.label if selected else model,
+                                  selected.effort if selected else effort)
+        if model:
+            summary = "Сохранено · " + label
+        else:
+            summary = "По умолчанию в agy · " + (label or "не удалось определить")
+        if pending_startup:
+            summary += "\nCLI ещё не сообщил активную модель."
+    return _agy_picker("model" if show_models else setting, scope, models, groups, group, current,
+                       summary, active=bool(current) and (bool(reported) if native else bool(model)),
+                       default_mode=not native and not model)
 
 
 def _send_agy_settings(pane_id, topic_id, setting, arg):
     text, keyboard = _agy_settings(pane_id, setting, arg)
     markup = {"inline_keyboard": keyboard} if keyboard else None
-    tg_send(text, topic_id=topic_id, reply_markup=markup)
+    tg_send(text, topic_id=topic_id, reply_markup=markup, parse_mode="HTML" if keyboard else None)
 
 
 def _handle_agy_settings_callback(cb_id, data, msg):
@@ -1875,20 +1950,18 @@ def _handle_agy_settings_callback(cb_id, data, msg):
     if (not pane_id or tg_sessions.get_agent(pane_id) != AgentKind.ANTIGRAVITY.value
             or not pane_exists(pane_id)):
         tg_api("answerCallbackQuery", {
-            **response, "text": "⚠️ Нет активной сессии Antigravity", "show_alert": True,
+            **response, "text": "Нет активной сессии Antigravity", "show_alert": True,
         })
         return
     native = tg_sessions._load().get("pane_to_startup", {}).get(pane_id, {}).get("native") is True
     if native:
         tg_api("answerCallbackQuery", response)
-    keyboard = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
-    show_models = any(
-        button.get("callback_data", "").startswith("agy-model:")
-        for row in keyboard for button in row
-    )
+    old_keyboard = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
+    # Effort callbacks from a previous combined model/effort menu return to its model list.
+    show_models = any(button.get("callback_data", "").split(":")[-1] == "default"
+                      for row in old_keyboard for button in row)
     text, keyboard = _agy_settings(
-        pane_id, action.removeprefix("agy-"), token or "-", callback=True,
-        show_models=show_models,
+        pane_id, action.removeprefix("agy-"), token or "-", callback=True, show_models=show_models,
     )
     if not keyboard:
         if native:
@@ -1897,8 +1970,8 @@ def _handle_agy_settings_callback(cb_id, data, msg):
             tg_api("answerCallbackQuery", {**response, "text": text, "show_alert": True})
         return
     if not native:
-        tg_api("answerCallbackQuery", {**response, "text": "Настройки сохранены для следующего запроса"})
-    tg_edit(msg.get("message_id"), text, reply_markup={"inline_keyboard": keyboard})
+        tg_api("answerCallbackQuery", response)
+    tg_edit(msg.get("message_id"), text, parse_mode="HTML", reply_markup={"inline_keyboard": keyboard})
 
 
 def _effort_keyboard(current, agent=AgentKind.CLAUDE):

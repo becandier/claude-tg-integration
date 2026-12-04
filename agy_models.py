@@ -36,6 +36,26 @@ class AgyModel:
         return self.slug.rsplit("-", 1)[0] if self.effort else self.slug
 
     @property
+    def orchestrator_variant(self):
+        if self.slug == "gemini-pro-orchestrator" or self.slug.startswith("gemini-pro-orchestrator-"):
+            match = re.fullmatch(r"Orchestrator \(([^()]+)\)", self.label)
+            if match:
+                return match[1]
+        return ""
+
+    @property
+    def group_label(self):
+        if self.orchestrator_variant:
+            return "Orchestrator"
+        return self.label.rsplit(" (", 1)[0] if self.effort else self.label
+
+    @property
+    def option_label(self):
+        if self.effort:
+            return self.label.rsplit("(", 1)[1][:-1]
+        return self.orchestrator_variant or self.label
+
+    @property
     def token(self):
         return sha256(self.slug.encode()).hexdigest()[:32]
 
@@ -121,3 +141,16 @@ def effort_variants(models, slug):
         (model for model in models if model.effort and model.family == current.family),
         key=lambda model: _TIERS.index(model.effort),
     )
+
+
+def model_groups(models):
+    """Group catalog entries for display, keeping distinct non-tiered models selectable."""
+    families = {}
+    for model in models:
+        key = "orchestrator" if model.orchestrator_variant else "model:" + model.family
+        token = sha256(key.encode()).hexdigest()[:24]
+        families.setdefault(token, []).append(model)
+    for choices in families.values():
+        if all(choice.effort for choice in choices):
+            choices.sort(key=lambda choice: _TIERS.index(choice.effort))
+    return families

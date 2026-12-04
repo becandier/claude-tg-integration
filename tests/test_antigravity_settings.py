@@ -75,6 +75,102 @@ class AgySettingsTests(unittest.TestCase):
             **self.msg, "reply_markup": {"inline_keyboard": keyboard or []},
         }})
 
+    def buttons(self, call):
+        return {button["text"]: button["callback_data"]
+                for row in call.kwargs["reply_markup"]["inline_keyboard"] for button in row}
+
+    def test_family_navigation_and_back_only_edit_the_card(self):
+        _, status = self.setup_native()
+        with patch.object(watcher.tg_agy_status, "native_status", return_value=status), \
+                patch.object(watcher, "_switch_agy_native_model") as switch:
+            watcher.handle_model(self.msg, "/model")
+            root = self.buttons(self.send.call_args)
+            self.assertIn("✓ Gemini 4 Neon", root)
+            self.assertIn("По умолчанию в agy", root)
+            self.assertNotIn("Gemini 4 Neon (Low)", root)
+            self.assertEqual(self.send.call_args.kwargs["parse_mode"], "HTML")
+            self.press(root["✓ Gemini 4 Neon"])
+            variants = self.buttons(self.edit.call_args)
+            self.assertEqual(list(variants), ["Low", "✓ High", "‹ Все модели"])
+            self.press(variants["‹ Все модели"])
+            self.assertEqual(self.buttons(self.edit.call_args), root)
+            switch.assert_not_called()
+            self.assertEqual(self.selected(), ("", ""))
+
+    def test_group_level_applies_exact_slug_and_orchestrator_is_not_an_effort(self):
+        extra = agy_models.AgyModel("gemini-pro-orchestrator-neon", "Orchestrator (Neon)")
+        self.catalog.return_value = (MODELS + [extra], MODELS[0])
+        watcher.handle_model(self.msg, "/model")
+        root = self.buttons(self.send.call_args)
+        self.press(root["Gemini 4 Neon"])
+        self.assertEqual(self.selected(), ("", ""))
+        self.press(self.buttons(self.edit.call_args)["Low"])
+        self.assertEqual(self.selected(), (MODELS[1].slug, "low"))
+        self.press(root["Orchestrator"])
+        choices = self.buttons(self.edit.call_args)
+        self.assertEqual(list(choices), ["Carbon", "Neon", "‹ Все модели"])
+        self.assertIn("Выбери вариант", self.edit.call_args.args[1])
+        self.assertEqual(self.selected(), (MODELS[1].slug, "low"))
+        self.press(choices["Neon"])
+        self.assertEqual(self.selected(), (extra.slug, ""))
+
+    def test_effort_menu_uses_active_family_and_recovers_through_back(self):
+        _, status = self.setup_native()
+        tg_sessions.save_model_settings("%1", MODELS[2].slug, "high")
+        with patch.object(watcher.tg_agy_status, "native_status", return_value=status):
+            watcher.handle_effort(self.msg, "/effort")
+        buttons = self.buttons(self.send.call_args)
+        self.assertEqual(list(buttons), ["Low", "✓ High", "‹ Все модели"])
+        self.assertTrue(buttons["Low"].endswith(MODELS[1].token))
+
+    def test_scoped_button_and_removed_family_are_rejected_without_writing(self):
+        watcher.handle_model(self.msg, "/model")
+        buttons = self.buttons(self.send.call_args)
+        self.catalog.return_value = ([MODELS[2]], MODELS[2])
+        self.press(buttons["Gemini 4 Neon"])
+        self.assertTrue(self.api.call_args.args[1]["show_alert"])
+        self.edit.assert_not_called()
+        self.assertEqual(self.selected(), ("", ""))
+        self.catalog.return_value = (MODELS, MODELS[1])
+        tg_sessions.save_topic("%1", 43)
+        tg_sessions.save_topic("%2", 42)
+        tg_sessions.save_agent("%2", "antigravity")
+        self.press(buttons["Custom Model"])
+        self.assertTrue(self.api.call_args.args[1]["show_alert"])
+        self.assertEqual(tg_sessions.get_model_settings("%2"), ("", ""))
+        self.edit.assert_not_called()
+
+    def test_missing_catalog_offers_refresh_and_preserves_choice(self):
+        tg_sessions.save_model_settings("%1", MODELS[0].slug, "high")
+        self.catalog.side_effect = FileNotFoundError("agy")
+        watcher.handle_model(self.msg, "/model")
+        buttons = self.buttons(self.send.call_args)
+        self.assertEqual(list(buttons), ["Обновить список"])
+        self.press(buttons["Обновить список"])
+        self.assertEqual(self.selected(), (MODELS[0].slug, "high"))
+        self.catalog.side_effect = None
+        self.press(buttons["Обновить список"])
+        self.assertIn("✓ Gemini 4 Neon", self.buttons(self.edit.call_args))
+        self.assertEqual(self.selected(), (MODELS[0].slug, "high"))
+
+    def test_confirmed_pinned_variant_can_be_selected_again_without_restarting(self):
+        _, status = self.setup_native()
+        tg_sessions.save_model_settings("%1", MODELS[0].slug, "high")
+        with patch.object(watcher.tg_agy_status, "native_status", return_value=status), \
+                patch.object(watcher, "_switch_agy_native_model") as switch:
+            watcher.handle_effort(self.msg, "/effort")
+            self.press(self.buttons(self.send.call_args)["✓ High"])
+            self.assertIn("✓ High", self.buttons(self.edit.call_args))
+            self.assertIn("Сейчас в топике · Gemini 4 Neon · High", self.edit.call_args.args[1])
+            switch.assert_not_called()
+
+    def test_unknown_custom_labels_are_escaped_in_card(self):
+        custom = agy_models.AgyModel("special", "A < B & C")
+        self.catalog.return_value = ([custom], custom)
+        watcher.handle_model(self.msg, "/model")
+        self.assertIn("A &lt; B &amp; C", self.send.call_args.args[0])
+        self.assertIn("A < B & C", self.buttons(self.send.call_args))
+
     def test_typed_model_and_effort_update_pair(self):
         watcher.handle_model(self.msg, "/model gemini-4-neon-high")
         self.assertEqual(self.selected(), ("gemini-4-neon-high", "high"))
@@ -108,12 +204,13 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.selected(), ("gemini-4-neon-high", "high"))
         self.press("agy-model:default")
         self.assertEqual(self.selected(), ("", ""))
-        self.assertIn("по умолчанию", self.edit.call_args.args[1])
+        self.assertIn("По умолчанию в agy", self.edit.call_args.args[1])
 
     def test_model_menu_names_default_without_pinning_it(self):
         watcher.handle_model(self.msg, "/model")
-        self.assertIn("Модель CLI по умолчанию: Gemini 4 Neon (Low)", self.send.call_args.args[0])
-        self.assertIn("Effort: low", self.send.call_args.args[0])
+        self.assertIn("По умолчанию в agy · Gemini 4 Neon · Low", self.send.call_args.args[0])
+        buttons = self.buttons(self.send.call_args)
+        self.assertEqual([label for label in buttons if label.startswith("✓ ")], ["✓ По умолчанию в agy"])
         self.assertEqual(self.selected(), ("", ""))
 
     def test_default_probe_timeout_is_reported_as_unknown(self):
@@ -155,9 +252,8 @@ class AgySettingsTests(unittest.TestCase):
         self.setup_unready()
         watcher.handle_effort(self.msg, "/effort")
         text = self.send.call_args.args[0]
-        self.assertIn("Сохранённая модель: Gemini 4 Neon (High)", text)
+        self.assertIn("Сохранено · Gemini 4 Neon · High", text)
         self.assertIn("CLI ещё не сообщил активную модель", text)
-        self.assertIn("Effort: high", text)
 
     def test_selected_model_effort_or_default_restarts_in_same_pane(self):
         for setting, choice, model, effort in (
@@ -259,8 +355,7 @@ class AgySettingsTests(unittest.TestCase):
         _, status = self.setup_native()
         with patch.object(watcher.tg_agy_status, "native_status", return_value=status):
             watcher.handle_model(self.msg, "/model")
-        self.assertIn("Модель: Gemini 4 Neon (High)", self.send.call_args.args[0])
-        self.assertIn("Effort: high", self.send.call_args.args[0])
+        self.assertIn("Сейчас в топике · Gemini 4 Neon · High", self.send.call_args.args[0])
         self.assertEqual(self.selected(), ("", ""))
 
     def test_native_model_switch_uses_same_pane_and_preserves_thread_and_queue(self):
@@ -288,7 +383,7 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.selected(), (expected.slug, expected.effort))
         self.assertEqual(tg_sessions.get_session_id("%1"), status_before["conversation_id"])
         self.assertEqual(tg_sessions.pending_messages("%1")[0]["message_id"], 71)
-        self.assertIn("Модель: Gemini 4 Neon (Low)", self.send.call_args.args[0])
+        self.assertIn("Сейчас в топике · Gemini 4 Neon · Low", self.send.call_args.args[0])
 
     def test_native_model_switch_rejects_pending_permissions(self):
         _, status = self.setup_native(tool_confirmation_pending=True)

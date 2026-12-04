@@ -184,7 +184,7 @@ class AntigravityRoutingTests(unittest.TestCase):
                                     for text in outbound), outbound)
                 messages_before_query = len(outbound)
                 yield [update(101, "/model")]
-                self.assertTrue(any(model["display_name"] in text
+                self.assertTrue(any("Сейчас в топике · Native Sample · High" in text
                                     for text in outbound[messages_before_query:]), outbound)
                 self.assertEqual(submitted, [])
                 publish_status(panes[0], session_id="", pending_confirmation=True)
