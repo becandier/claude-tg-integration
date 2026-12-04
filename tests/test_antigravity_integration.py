@@ -1,4 +1,4 @@
-"""Exercise Telegram polling and the Antigravity worker with a fake agy CLI."""
+"""Exercise the native Antigravity launch and Telegram routing in isolation."""
 
 import io
 import json
@@ -12,7 +12,8 @@ from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import tg_antigravity as worker
+import tg_agy_delivery
+import tg_agy_status
 import tg_reply_watcher as watcher
 import tg_resume
 import tg_sessions
@@ -23,16 +24,17 @@ class FinishedPolling(Exception):
 
 
 class AntigravityRoutingTests(unittest.TestCase):
-    def test_two_topic_messages_use_selected_model_and_continue_conversation(self):
-        first_pane, second_pane = "%71", "%72"
-        topic = 801
-        chat = -1001
-        user = 1901
+    def test_native_model_is_visible_before_first_turn_and_conversation_resumes(self):
+        topic, chat, user = 801, -1001, 1901
         conversation = "13a4764b-b3b2-4ecc-aa2e-2ff4b1518fc4"
+        panes = ["%71", "%72"]
         prompts = ["Keep this 'literal'.\nNext line.", "What did I say?"]
-        cli_prompts = [f"{watcher.PROMPT_MARKER} {prompt}" for prompt in prompts]
-        first_message = 104
-        second_message = 105
+        message_ids = [104, 105]
+        expected_prompts = [
+            f"{watcher.PROMPT_MARKER} [tg-message-id:{message_id}] {prompt}"
+            for message_id, prompt in zip(message_ids, prompts)
+        ]
+        model = {"id": "sample-high", "display_name": "Native Sample (High)", "effort": "high"}
 
         def update(message_id, text):
             return {"update_id": message_id, "message": {
@@ -42,100 +44,143 @@ class AntigravityRoutingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
-            argv_log = root / "agy.jsonl"
             binary = root / "agy"
-            binary.write_text(
-                "#!/bin/sh\n"
-                f"exec {shlex.quote(sys.executable)} - \"$@\" <<'PYTHON'\n"
-                "import json, sys\n"
-                "args = sys.argv[1:]\n"
-                "if args == ['models']:\n"
-                "    print('sample-low  Sample (Low)')\n"
-                "    print('sample-high  Sample (High)')\n"
-                "else:\n"
-                f"    with open({str(argv_log)!r}, 'a') as output:\n"
-                "        print(json.dumps(args), file=output)\n"
-                f"    print(json.dumps(dict(status='SUCCESS', conversation_id={conversation!r},"
-                " response='Echo: ' + args[1])))\n"
-                "PYTHON\n",
-                encoding="utf-8",
-            )
-            binary.chmod(0o700)
-            stack.enter_context(patch.dict(os.environ, {"PATH": str(root)}))
-            stack.enter_context(patch.object(tg_sessions, "SESSIONS_FILE", str(root / "sessions.json")))
-            stack.enter_context(patch.object(tg_resume, "RESUME_FILE", str(root / "resume.json")))
+            binary.touch(mode=0o700)
             project = root / "project"
             project.mkdir()
+            brain = root / "brain"
+            transcript = brain / conversation / ".system_generated/logs/transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            sessions_path = root / "sessions.json"
+            offset = root / "offset"
+            offset.write_text("0", encoding="utf-8")
+            stack.enter_context(patch.dict(os.environ, {"PATH": str(root), "HOME": str(root)}))
+            stack.enter_context(patch.object(tg_sessions, "SESSIONS_FILE", str(sessions_path)))
+            stack.enter_context(patch.object(tg_resume, "RESUME_FILE", str(root / "resume.json")))
+            stack.enter_context(patch.object(tg_agy_delivery, "BRAIN_DIR", brain))
             for name, value in {
                 "BOT_TOKEN": "fake-token", "CHAT_ID": chat, "USER_ID": user,
-                "PID_FILE": str(root / "watcher.pid"), "OFFSET_FILE": str(root / "offset"),
+                "PID_FILE": str(root / "watcher.pid"), "OFFSET_FILE": str(offset),
                 "PROJECTS_ROOT": str(root), "TERMINAL_MODE": "none",
             }.items():
                 stack.enter_context(patch.object(watcher, name, value))
-            for name in ("setup_logging", "sync_topic_titles", "poll_codex_progress", "check_dead_panes"):
+            for name in ("setup_logging", "poll_codex_progress", "check_dead_panes"):
                 stack.enter_context(patch.object(watcher, name))
             stack.enter_context(patch.object(watcher.signal, "signal"))
             stack.enter_context(redirect_stdout(io.StringIO()))
-            tmux_send = stack.enter_context(patch.object(watcher, "tmux_send"))
-            codex_send = stack.enter_context(patch.object(watcher, "tmux_send_codex"))
-
-            (root / "offset").write_text("0", encoding="utf-8")
             launches = []
             live_panes = {}
-            real_run = subprocess.run
+            input_buffers = {}
+            pasted = {}
+            submitted = []
+
+            def publish_status(pane, *, session_id=conversation, pending_confirmation=False):
+                registration = tg_sessions._load()["pane_to_startup"][pane]
+                self.assertTrue(registration["native"])
+                command = shlex.split(launches[panes.index(pane)]["statusLine"]["command"])
+                self.assertEqual(command[:2], [sys.executable, tg_agy_status.__file__])
+                payload = {"model": model, "conversation_id": session_id,
+                           "agent_state": "idle", "tool_confirmation_pending": pending_confirmation}
+                with patch.dict(os.environ, {"TMUX_PANE": pane}), \
+                        patch.object(sys, "argv", command[1:]), \
+                        patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode("utf-8")))):
+                    tg_agy_status.main()
+                self.assertEqual(tg_agy_status.native_status(pane)["display_name"], model["display_name"])
 
             def run(argv, **kwargs):
                 if argv[0] == str(binary):
-                    return real_run(argv, **kwargs)
+                    self.assertEqual(argv[-1], "models", f"Unexpected separate agy invocation: {argv}")
+                    return subprocess.CompletedProcess(argv, 0, "sample-high  Sample (High)\n", "")
                 self.assertEqual(argv[0], "tmux")
                 command = argv[1]
                 stdout = ""
                 if command == "new-session":
                     session = argv[argv.index("-s") + 1]
                     self.assertEqual(argv[argv.index("-c") + 1], str(project.resolve()))
-                    self.assertEqual(argv[-2:], [sys.executable, worker.__file__])
-                    pane = first_pane if not launches else second_pane
-                    launches.append(session)
+                    self.assertEqual(argv[7], str(binary))
+                    self.assertNotIn("-p", argv[7:])
+                    pane = panes[len(launches)]
+                    if launches:
+                        self.assertEqual(argv[argv.index("--conversation") + 1], conversation)
+                    launches.append(json.loads(argv[argv.index("--settings") + 1]))
                     live_panes[pane] = session
                 elif command == "list-panes":
                     if "-t" in argv:
                         session = argv[argv.index("-t") + 1]
                         stdout = next(pane for pane, name in live_panes.items() if name == session) + "\n"
+                    elif argv[-1] == "#{pane_id} #{session_name}":
+                        stdout = "\n".join(f"{pane} {name}" for pane, name in live_panes.items())
                     else:
                         stdout = "\n".join(live_panes)
                 elif command == "display-message":
+                    session = live_panes.get(argv[argv.index("-t") + 1], "")
+                    if argv[-1] == "#{session_name} #{cursor_y}":
+                        stdout = f"{session} 0\n"
+                    else:
+                        self.assertEqual(argv[-1], "#{session_name}")
+                        stdout = session + "\n"
+                elif command == "capture-pane":
+                    stdout = "❯ Type / to see available commands\n"
+                elif command == "load-buffer":
+                    input_buffers[argv[argv.index("-b") + 1]] = kwargs["input"]
+                elif command == "paste-buffer":
+                    pasted[argv[argv.index("-t") + 1]] = input_buffers.pop(argv[argv.index("-b") + 1])
+                elif command == "send-keys":
+                    self.assertEqual(argv[-1], "Enter")
                     pane = argv[argv.index("-t") + 1]
-                    self.assertEqual(argv[-1], "#{session_name}")
-                    stdout = live_panes[pane] + "\n"
+                    prompt = pasted.pop(pane)
+                    index = len(submitted)
+                    self.assertEqual(prompt, expected_prompts[index])
+                    submitted.append((pane, prompt))
+                    rows = [
+                        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                         "content": f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"},
+                        {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+                         "content": f"Answer {index + 1}"},
+                    ]
+                    with transcript.open("a", encoding="utf-8") as output:
+                        for row in rows:
+                            output.write(json.dumps(row) + "\n")
+                    publish_status(pane)
                 else:
                     self.fail(f"Unexpected tmux command: {argv}")
                 return subprocess.CompletedProcess(argv, 0, stdout, "")
 
             stack.enter_context(patch.object(subprocess, "run", side_effect=run))
-
-            def run_worker(pane, message_id, cli_prompt):
-                self.assertEqual(tg_sessions.pending_messages(pane), [{"text": cli_prompt, "message_id": message_id}])
-                with patch.dict(os.environ, {"TMUX_PANE": pane}), \
-                        patch.object(worker.time, "sleep", side_effect=worker.WorkerStopped):
-                    worker.main()
-                self.assertEqual(tg_sessions.pending_messages(pane), [])
-                self.assertEqual(tg_sessions.get_session_id(pane), conversation)
+            outbound = []
+            replies = []
 
             def poll_batches():
-                yield [update(100, "/newgemini project"), update(101, "/model sample-low"),
-                       update(102, "/effort high"), update(first_message, prompts[0])]
-                self.assertEqual(tg_sessions.get_model_settings(first_pane), ("sample-high", "high"))
-                run_worker(first_pane, first_message, cli_prompts[0])
+                yield [update(100, "/newgemini project")]
+                self.assertEqual(len(launches), 1)
+                self.assertEqual(submitted, [])
+                publish_status(panes[0], session_id="")
+                yield []
+                self.assertTrue(any(model["display_name"] in text and "Effort: high" in text
+                                    for text in outbound), outbound)
+                messages_before_query = len(outbound)
+                yield [update(101, "/model")]
+                self.assertTrue(any(model["display_name"] in text
+                                    for text in outbound[messages_before_query:]), outbound)
+                self.assertEqual(submitted, [])
+                publish_status(panes[0], session_id="", pending_confirmation=True)
+                yield [update(message_ids[0], prompts[0])]
+                self.assertEqual(submitted, [])
+                publish_status(panes[0], session_id="")
+                yield []  # Allow the watcher to submit the queued turn.
+                yield []  # Let transcript polling collect the first response.
+                self.assertEqual(replies, [(topic, message_ids[0], "Answer 1")])
                 self.assertEqual(tg_resume.get(topic)["session_id"], conversation)
-                # Simulate the tmux server and temporary session state being lost on reboot.
                 live_panes.clear()
-                Path(tg_sessions.SESSIONS_FILE).unlink()
-                yield [update(second_message, prompts[1])]
-                run_worker(second_pane, second_message, cli_prompts[1])
+                sessions_path.unlink()
+                yield [update(message_ids[1], prompts[1])]
+                self.assertEqual(len(launches), 2)
+                publish_status(panes[1])
+                yield []  # One cycle for submission, another to collect the response.
+                yield []
                 raise FinishedPolling
 
             batches = poll_batches()
-            replies = []
 
             def telegram(method, params=None, **_kwargs):
                 if method == "getUpdates":
@@ -144,23 +189,15 @@ class AntigravityRoutingTests(unittest.TestCase):
                     return {"ok": True, "result": {"message_thread_id": topic}}
                 if method == "sendMessage" and "reply_to_message_id" in params:
                     replies.append((params["message_thread_id"], params["reply_to_message_id"], params["text"]))
+                elif method in ("sendMessage", "editMessageText"):
+                    outbound.append(params["text"])
                 return {"ok": True, "result": {"message_id": 700}}
 
             stack.enter_context(patch.object(watcher, "tg_api", side_effect=telegram))
             with self.assertRaises(FinishedPolling):
                 watcher.main()
 
-            tmux_send.assert_not_called()
-            codex_send.assert_not_called()
-            self.assertEqual(replies, [(topic, first_message, "Echo: " + cli_prompts[0]),
-                                       (topic, second_message, "Echo: " + cli_prompts[1])])
-            self.assertEqual(int((root / "offset").read_text()), second_message + 1)
-            first, second = [json.loads(line) for line in argv_log.read_text().splitlines()]
-            for args, prompt in zip((first, second), cli_prompts):
-                self.assertEqual(args[:2], ["-p", prompt])
-                flags = dict(zip(args[2::2], args[3::2]))
-                self.assertEqual(flags["--output-format"], "json")
-                self.assertEqual(flags["--model"], "sample-high")
-                self.assertEqual(flags["--effort"], "high")
-            self.assertNotIn("--conversation", first)
-            self.assertEqual(second[second.index("--conversation") + 1], conversation)
+            self.assertEqual(submitted, list(zip(panes, expected_prompts)))
+            self.assertEqual(replies, [(topic, message_ids[0], "Answer 1"),
+                                       (topic, message_ids[1], "Answer 2")])
+            self.assertEqual(int(offset.read_text(encoding="utf-8")), message_ids[1] + 1)

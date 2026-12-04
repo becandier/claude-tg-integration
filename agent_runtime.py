@@ -6,7 +6,10 @@ from enum import Enum
 import json
 import os
 import re
+import shlex
 import sys
+
+import agy_models
 
 
 class AgentKind(str, Enum):
@@ -34,6 +37,7 @@ class LaunchSpec:
     # Id сессии CLI для продолжения истории (восстановление после перезагрузки).
     resume_session_id: str = ""
     claude_launcher: str = ""
+    status_session: str = ""
 
 
 @dataclass(frozen=True)
@@ -318,16 +322,33 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
         "tmux", "new-session", "-d", "-s", spec.session_name,
         "-c", spec.project_dir,
     ]
-    if spec.agent is AgentKind.ANTIGRAVITY:
-        worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_antigravity.py")
-        return argv + [sys.executable, worker]
     if spec.model and not _SAFE_MODEL_RE.fullmatch(spec.model):
         raise ValueError("invalid model")
-    efforts = _CLAUDE_EFFORTS if spec.agent is AgentKind.CLAUDE else _CODEX_EFFORTS
+    efforts = _CODEX_EFFORTS if spec.agent is AgentKind.CODEX else _CLAUDE_EFFORTS
     if spec.effort and spec.effort not in efforts:
         raise ValueError("invalid effort")
     if spec.resume_session_id and not _RESUME_ID_RE.fullmatch(spec.resume_session_id):
         raise ValueError("invalid resume session id")
+
+    if spec.agent is AgentKind.ANTIGRAVITY:
+        binary = agy_models.agy_binary()
+        if not binary:
+            raise ValueError("CLI не найден: agy")
+        status_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_agy_status.py")
+        settings = {"statusLine": {
+            "type": "command",
+            "command": shlex.join([sys.executable, status_script, spec.status_session or spec.session_name]),
+            "enabled": True,
+            "stack_with_default": True,
+        }}
+        agy_argv = [binary, "--settings", json.dumps(settings)]
+        if spec.resume_session_id:
+            agy_argv += ["--conversation", spec.resume_session_id]
+        if spec.model:
+            agy_argv += ["--model", spec.model]
+        if spec.effort:
+            agy_argv += ["--effort", spec.effort]
+        return argv + agy_argv
 
     if spec.agent is AgentKind.CLAUDE:
         if spec.claude_launcher and not (

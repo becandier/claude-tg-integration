@@ -249,6 +249,11 @@ def save_startup(pane_id, state):
 
 def queue_message(pane_id, text, message_id):
     def _do(data):
+        startup = data.get("pane_to_startup", {}).get(pane_id, {})
+        last_submitted = startup.get("last_submitted_id")
+        if (startup.get("native") and type(last_submitted) is int
+                and type(message_id) is int and last_submitted >= message_id):
+            return
         pending = data.setdefault("pane_to_pending", {}).setdefault(pane_id, [])
         if not any(item["message_id"] == message_id for item in pending):
             pending.append({"text": text, "message_id": message_id})
@@ -282,6 +287,8 @@ def cleanup_pane(pane_id):
         data.get("pane_to_agent", {}).pop(pane_id, None)
         data.get("pane_to_session_id", {}).pop(pane_id, None)
         data.get("pane_to_codex_progress", {}).pop(pane_id, None)
+        data.get("pane_to_agy_status", {}).pop(pane_id, None)
+        data.get("pane_to_agy_turn", {}).pop(pane_id, None)
         data.get("pane_to_startup", {}).pop(pane_id, None)
         data.get("pane_to_pending", {}).pop(pane_id, None)
         data.get("pane_to_title", {}).pop(pane_id, None)

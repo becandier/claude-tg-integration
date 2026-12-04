@@ -11,3 +11,5 @@ TERMINAL_MODE="tab"
 TERMINAL_APP="iterm"
 # Абсолютный путь к launcher Claude для новых и восстанавливаемых сессий. Пустое значение использует PATH.
 CLAUDE_LAUNCHER=""
+# При необходимости укажи абсолютный путь к защищённому launcher Antigravity.
+# ANTIGRAVITY_LAUNCHER="/Users/yourname/Library/Application Support/GeminiNetSwitch/bin/agy"

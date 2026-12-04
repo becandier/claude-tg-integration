@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -38,10 +37,11 @@ class AntigravityRoutingTests(unittest.TestCase):
             self.assertEqual(runtime.parse_project_callback(callback.split(":", 1)[1]),
                              (AGENT, "team/app"))
 
-    def test_launch_registers_worker_with_settings_and_conversation(self):
+    def test_launch_registers_native_session_with_settings_and_conversation(self):
         spec = runtime.LaunchSpec(AGENT, "antigravity-123", self.directory,
                                   "gemini-pro", "max", resume_session_id=CONVERSATION)
-        with patch.object(watcher.subprocess, "run") as run:
+        with patch.object(watcher.subprocess, "run") as run, \
+                patch.object(runtime.agy_models, "agy_binary", return_value="/opt/agy"):
             run.return_value.returncode = 0
             run.return_value.stdout = "%7"
             self.assertEqual(watcher.spawn_agent_session(spec, 101), ("%7", None))
@@ -49,9 +49,10 @@ class AntigravityRoutingTests(unittest.TestCase):
         argv = run.call_args_list[0].args[0]
         self.assertEqual(argv[:7], ["tmux", "new-session", "-d", "-s", "antigravity-123",
                                     "-c", self.directory])
-        self.assertEqual(argv[7], runtime.sys.executable)
-        self.assertEqual(Path(argv[8]).name, "tg_antigravity.py")
-        self.assertEqual(len(argv), 9)
+        self.assertEqual(argv[7], "/opt/agy")
+        self.assertIn("tg_agy_status.py", argv[argv.index("--settings") + 1])
+        self.assertEqual(argv[argv.index("--conversation") + 1], CONVERSATION)
+        self.assertNotIn("-p", argv)
         self.assertEqual(tg_sessions.get_agent("%7"), AGENT.value)
         self.assertEqual(tg_sessions.get_topic("%7"), 101)
         self.assertEqual(tg_sessions.get_model_settings("%7"), ("gemini-pro", "max"))
@@ -62,7 +63,8 @@ class AntigravityRoutingTests(unittest.TestCase):
         tg_sessions.save_topic("%7", 101)
         tg_sessions.save_agent("%7", AGENT.value)
         attachment = watcher.agent_prompt("[Файл: /tmp/captioned.jpg] caption", AGENT, 9)
-        with patch.object(watcher, "pane_exists", return_value=True), \
+        with patch.object(watcher.agy_models, "protected_agy_launcher", return_value=None), \
+                patch.object(watcher, "pane_exists", return_value=True), \
                 patch.object(watcher, "tg_react") as react, \
                 patch.object(watcher, "_capture_pane") as capture:
             self.assertFalse(watcher.queue_if_blocked("%7", "first prompt", 8, 101))
@@ -102,7 +104,7 @@ class AntigravityRoutingTests(unittest.TestCase):
         tg_sessions.queue_message("%7", media_path, 8)
         tg_resume.refresh_pane(tg_sessions._load(), "%7")
 
-        with patch.object(watcher, "_agent_executable", return_value=("/opt/agy", "agy")), \
+        with patch.object(runtime.agy_models, "agy_binary", return_value="/opt/agy"), \
                 patch.object(watcher, "pane_exists", side_effect=lambda pane: pane == "%9"), \
                 patch.object(watcher.subprocess, "run") as run, \
                 patch.object(watcher, "tg_send", return_value={"ok": True, "result": {"message_id": 10}}), \
@@ -116,7 +118,10 @@ class AntigravityRoutingTests(unittest.TestCase):
         self.assertEqual(tg_sessions.pending_messages("%9"), [{"text": media_path, "message_id": 8}])
         self.assertFalse(tg_sessions.get_topic("%7"))
         self.assertEqual(watcher.media_dir_for_pane("%9"), os.path.dirname(media_path))
-        self.assertEqual(set(tg_sessions._load()["pane_to_startup"]["%9"]), {"session"})
+        startup = tg_sessions._load()["pane_to_startup"]["%9"]
+        self.assertTrue(startup["native"])
+        self.assertEqual(startup["message_id"], 10)
+        self.assertEqual(startup["resume_id"], CONVERSATION)
 
     def test_stats_reads_native_usage_and_saved_settings_without_tui(self):
         tg_sessions.save_topic("%7", 101)
