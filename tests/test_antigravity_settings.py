@@ -50,13 +50,6 @@ class AgyCatalogTests(unittest.TestCase):
         self.assertEqual(len(models), 1)
         self.assertIsNone(selected)
 
-    def test_cli_resolution_falls_back_to_installer_path(self):
-        with patch.object(agy_models, "protected_agy_launcher", return_value=None), \
-                patch.object(agy_models.shutil, "which", side_effect=[None, "/home/user/.local/bin/agy"]) as which:
-            self.assertEqual(agy_models.agy_binary(), "/home/user/.local/bin/agy")
-        self.assertEqual(which.call_args_list[0].args, ("agy",))
-        self.assertTrue(which.call_args_list[1].args[0].endswith("/.local/bin/agy"))
-
 
 class AgySettingsTests(unittest.TestCase):
     def setUp(self):

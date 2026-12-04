@@ -44,7 +44,8 @@ class AntigravityRoutingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
-            binary = root / "agy"
+            binary = root / "Library/Application Support/GeminiNetSwitch/bin/agy"
+            binary.parent.mkdir(parents=True)
             binary.touch(mode=0o700)
             project = root / "project"
             project.mkdir()

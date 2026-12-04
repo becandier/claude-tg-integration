@@ -63,7 +63,8 @@ class AntigravityRoutingTests(unittest.TestCase):
         tg_sessions.save_topic("%7", 101)
         tg_sessions.save_agent("%7", AGENT.value)
         attachment = watcher.agent_prompt("[Файл: /tmp/captioned.jpg] caption", AGENT, 9)
-        with patch.object(watcher.agy_models, "protected_agy_launcher", return_value=None), \
+        tg_sessions.save_startup("%7", {"launcher": "/mock/agy"})
+        with patch.object(watcher.agy_models, "agy_binary", return_value="/mock/agy"), \
                 patch.object(watcher, "pane_exists", return_value=True), \
                 patch.object(watcher, "tg_react") as react, \
                 patch.object(watcher, "_capture_pane") as capture:

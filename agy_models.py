@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -46,12 +45,7 @@ def protected_agy_launcher():
     config = load_config(optional=True)
     if "ANTIGRAVITY_LAUNCHER" in config:
         return config["ANTIGRAVITY_LAUNCHER"]
-    home = Path.home()
-    support = home / "Library" / "Application Support" / "GeminiNetSwitch"
-    panel = home / "Applications" / "Claude Network.app"
-    if os.path.lexists(support) or os.path.lexists(panel):
-        return str(support / "bin" / "agy")
-    return None
+    return str(Path.home() / "Library" / "Application Support" / "GeminiNetSwitch" / "bin" / "agy")
 
 
 def _executable_launcher(path):
@@ -65,20 +59,12 @@ def agy_binary():
         launcher = protected_agy_launcher()
     except OSError:
         return None
-    if launcher is not None:
-        return _executable_launcher(launcher)
-    return shutil.which("agy") or shutil.which(str(Path.home() / ".local" / "bin" / "agy"))
+    return _executable_launcher(launcher)
 
 
 def agy_pane_is_protected(launcher):
     """Allow a pane only if it was launched through the required wrapper."""
-    try:
-        required = protected_agy_launcher()
-    except OSError:
-        return False
-    if required is None:
-        return True
-    resolved = _executable_launcher(required)
+    resolved = agy_binary()
     return bool(resolved and launcher == resolved)
 
 

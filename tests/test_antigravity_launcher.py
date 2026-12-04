@@ -1,4 +1,5 @@
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,7 +21,7 @@ class ProtectedLauncherTests(unittest.TestCase):
         for obj, attr, options in (
             (Path, "home", {"return_value": home}),
             (tg_sessions, "SESSIONS_FILE", {"new": str(home / "sessions.json")}),
-            (agy_models.shutil, "which", {"return_value": "/global/agy"}),
+            (shutil, "which", {"return_value": "/global/agy"}),
         ):
             override = patch.object(obj, attr, **options)
             value = override.start()
@@ -53,15 +54,12 @@ class ProtectedLauncherTests(unittest.TestCase):
         self.which.assert_not_called()
 
     def test_missing_panel_launcher_never_calls_unprotected_cli(self):
-        (self.home / "Applications" / "Claude Network.app").mkdir(parents=True)
         self.assertIsNone(agy_models.agy_binary())
         with self.assertRaises(FileNotFoundError):
             agy_models.model_catalog()
         self.which.assert_not_called()
 
-    def test_discovery_prefers_panel_launcher_then_fails_closed(self):
-        self.assertEqual(agy_models.agy_binary(), "/global/agy")
-        self.which.reset_mock()
+    def test_default_launcher_must_be_executable(self):
         self.make_executable(self.launcher)
         self.assertEqual(agy_models.agy_binary(), str(self.launcher))
         self.launcher.chmod(0o600)

@@ -864,16 +864,19 @@ def spawn_agent_session(launch_spec, topic_id):
     return pane_id, None
 
 
-def _save_native_startup(pane_id, session_name, project_dir, response=None, *, resume_id="", launcher=None):
+def _save_native_startup(pane_id, session_name, project_dir, response=None, *, resume_id="", launcher=None, migration_hold=None):
     existing = tg_sessions._load().get("pane_to_startup", {}).get(pane_id, {})
     if launcher is None and existing.get("session") == session_name:
         launcher = existing.get("launcher")
     message_id = (response or {}).get("result", {}).get("message_id")
-    tg_sessions.save_startup(pane_id, {
+    state = {
         "native": True, "session": session_name, "project": project_dir,
         "started_at": time.time(), "message_id": message_id, "resume_id": resume_id,
         "launcher": launcher,
-    })
+    }
+    if migration_hold is not None:
+        state["migration_hold"] = migration_hold
+    tg_sessions.save_startup(pane_id, state)
     if message_id:
         tg_sessions.save_route(message_id, pane_id)
 
@@ -2010,6 +2013,16 @@ def _poll_native_agy(pane_id, state, topic_id):
         return
     session = state["session"]
     status_session = state.get("status_session") or session
+    if "migration_hold" in state and _tmux_pane_is_dead(pane_id):
+        if not state.get("notified"):
+            _native_startup_notice(
+                pane_id, state, topic_id,
+                "⚠️ Antigravity CLI завершился при запуске. Топик и терминал сохранены. "
+                "Проверь шлюз Gemini и перезапусти watcher.",
+            )
+            state["notified"] = True
+            tg_sessions.save_startup(pane_id, state)
+        return
     status = tg_agy_status.native_status(pane_id) or {}
     if status.get("session") != status_session:
         status = {}
@@ -2027,6 +2040,12 @@ def _poll_native_agy(pane_id, state, topic_id):
             ready += f"\nEffort: {effort}"
         _native_startup_notice(pane_id, state, topic_id, ready)
         state["ready"] = True
+        if "migration_hold" in state:
+            option = state["migration_hold"]
+            args = ["tmux", "set-option", "-p", "-t", pane_id]
+            args += ["remain-on-exit", option] if option else ["-u", "remain-on-exit"]
+            if subprocess.run(args, capture_output=True).returncode == 0:
+                state.pop("migration_hold")
         tg_sessions.save_startup(pane_id, state)
     elif not state.get("ready") and not state.get("notified") and time.time() - state["started_at"] > 20:
         _native_startup_notice(
@@ -3317,13 +3336,55 @@ def _legacy_agy_can_upgrade(output, project):
     ))
 
 
+def _tmux_pane_is_dead(pane):
+    result = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane, "#{pane_dead}"],
+        capture_output=True, text=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "1"
+
+
+def _retry_held_agy_pane(pane, startup):
+    launcher = startup.get("launcher")
+    if startup.get("ready") or not agy_models.agy_pane_is_protected(launcher):
+        return
+    result = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane, "#{session_name}\t#{pane_dead}\t#{pane_start_command}"],
+        capture_output=True, text=True,
+    )
+    fields = result.stdout.strip().split("\t", 2)
+    if result.returncode or len(fields) != 3 or fields[:2] != [startup["session"], "1"]:
+        return
+    try:
+        command = shlex.split(fields[2])
+    except ValueError:
+        return
+    if not command or command[0] != launcher:
+        return
+
+    def reset(data):
+        data.get("pane_to_agy_status", {}).pop(pane, None)
+        data["pane_to_startup"][pane].update(started_at=time.time(), notified=False)
+
+    tg_sessions._with_lock(reset)
+    # tmux reuses the verified launcher and arguments recorded during migration.
+    result = subprocess.run(["tmux", "respawn-pane", "-t", pane], capture_output=True)
+    if result.returncode:
+        logger.warning("[Antigravity] Could not retry interactive CLI in pane %s", pane)
+
+
 def _upgrade_unused_agy_panes():
     """On watcher restart, open the real CLI in unused or region-denied pre-TUI topics."""
     data = tg_sessions._load()
     worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_antigravity.py")
     for pane, startup in data.get("pane_to_startup", {}).items():
-        if (startup.get("native") or data.get("pane_to_agent", {}).get(pane) != "antigravity"
-                or data.get("pane_to_pending", {}).get(pane)
+        if data.get("pane_to_agent", {}).get(pane) != "antigravity" or not data.get("pane_to_topic", {}).get(pane):
+            continue
+        if startup.get("native"):
+            if "migration_hold" in startup:
+                _retry_held_agy_pane(pane, startup)
+            continue
+        if (data.get("pane_to_pending", {}).get(pane)
                 or data.get("pane_to_session_id", {}).get(pane)):
             continue
         session = startup.get("session")
@@ -3365,6 +3426,19 @@ def _upgrade_unused_agy_panes():
         except ValueError as exc:
             logger.warning("[Antigravity] Could not upgrade %s: %s", pane, exc)
             continue
+        previous = subprocess.run(
+            ["tmux", "show-options", "-pqv", "-t", pane, "remain-on-exit"],
+            capture_output=True, text=True,
+        )
+        if previous.returncode:
+            continue
+        hold = subprocess.run(
+            ["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"],
+            capture_output=True,
+        )
+        if hold.returncode:
+            logger.warning("[Antigravity] Could not preserve pane %s during migration", pane)
+            continue
         upgraded = subprocess.run(
             ["tmux", "respawn-pane", "-k", "-t", pane, "-c", project, *command],
             capture_output=True, text=True,
@@ -3375,7 +3449,10 @@ def _upgrade_unused_agy_panes():
         routes = [int(msg) for msg, target in data.get("msg_to_pane", {}).items()
                   if target == pane and msg.isdecimal()]
         notice = {"ok": True, "result": {"message_id": routes[0]}} if len(routes) == 1 else None
-        _save_native_startup(pane, session, project, notice, launcher=command[0])
+        _save_native_startup(
+            pane, session, project, notice, launcher=command[0],
+            migration_hold=previous.stdout.strip(),
+        )
         logger.info("[Antigravity] Opened interactive CLI in unused pane %s", pane)
 
 
