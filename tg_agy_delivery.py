@@ -16,8 +16,7 @@ from tg_output import telegram_parts
 
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 CONVERSATION_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
-TURN_TIMEOUT = 30 * 60
-INPUT_TIMEOUT = 90
+INPUT_NOTICE_DELAY = 90
 _TURN_MAP = "pane_to_agy_turn"
 _FOLLOWING_MAP = "pane_to_agy_following"
 
@@ -200,8 +199,10 @@ def _claim(pane, session, topic, conversation, *, working):
         pending = data.get("pane_to_pending", {}).get(pane, [])
         if not pending or not _owns(data, pane, session, topic):
             return
-        if head and (not working or head["session"] != session
+        if head and (head["session"] != session
                      or head["conversation"] and conversation and head["conversation"] != conversation):
+            return
+        if head and not working and not head.get("input_notice_sent"):
             return
         following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
         last = following[-1] if following else head
@@ -231,7 +232,7 @@ def _claim(pane, session, topic, conversation, *, working):
             record = {
                 "message_id": message_id, "input_hash": digest, "session": session,
                 "conversation": conversation, "started_at": time.time(),
-                "positions": positions, "chunks_sent": 0, "queued_while_working": working,
+                "positions": positions, "chunks_sent": 0,
                 "payload_length": len(payload),
             }
             if head:
@@ -247,13 +248,17 @@ def _claim(pane, session, topic, conversation, *, working):
 
 
 def _update(pane, session, topic, turn, *, completed=False, observation=None, **updates):
+    applied = False
+
     def change(data):
+        nonlocal applied
         turns = data.get(_TURN_MAP, {})
         current = turns.get(pane)
         if not _owns(data, pane, session, topic) or not current or current != turn:
             return
         if updates:
             current.update(updates)
+            applied = True
             return
         following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
         # One native answer can cover consecutive Telegram messages in the same
@@ -304,10 +309,12 @@ def _update(pane, session, topic, turn, *, completed=False, observation=None, **
             turns.pop(pane, None)
         if not following:
             data.get(_FOLLOWING_MAP, {}).pop(pane, None)
+        applied = True
 
     tg_sessions._with_lock(change)
-    if updates:
+    if applied and updates:
         turn.update(updates)
+    return applied
 
 
 def _submit_next(pane, session, topic, conversation, working, can_submit, submit):
@@ -320,7 +327,9 @@ def _submit_next(pane, session, topic, conversation, working, can_submit, submit
     result = submit(literal_prompt(item["text"], message_id))
     if result != "defer":
         tg_sessions.save_reply_to(pane, message_id)
-    if result is True:
+    # After a successful or ambiguous Enter the transcript decides the outcome.
+    # Only a definite failure before Enter can retire or requeue this input.
+    if result not in ("defer", "not_pasted"):
         return
 
     def finish(data):
@@ -331,11 +340,8 @@ def _submit_next(pane, session, topic, conversation, working, can_submit, submit
         last = following[-1] if following else head
         if not last or last["message_id"] != message_id:
             return
-        if result != "defer":
-            if result == "not_pasted":
-                last["submit_failed"] = True
-            else:
-                last["uncertain_submit"] = True  # Never replay an uncertain Enter.
+        if result == "not_pasted":
+            last["submit_failed"] = True
             return
         # The submitter rechecked the live UI and guarantees it sent no keys.
         if following:
@@ -355,10 +361,26 @@ def _reply(send, pane, topic, message_id, chunk, parse_mode=None, fallback=None)
         result = send(fallback, topic_id=topic, reply_to=message_id)
     if result.get("ok"):
         reply_id = result.get("result", {}).get("message_id")
-        if reply_id:
+        if type(reply_id) is int and reply_id > 0:
             tg_sessions.save_route(reply_id, pane)
-        return result
+            return result
     return None
+
+
+def _send_final(pane, session, topic, turn, send):
+    final = NativeResponse(**turn["pending_reply"])
+    for index, (chunk, parse_mode, fallback) in enumerate(telegram_parts(final.answer)):
+        if index < turn["chunks_sent"]:
+            continue
+        receipt = _reply(send, pane, topic, turn["message_id"], chunk, parse_mode, fallback)
+        if not receipt:
+            return
+        progress = {"chunks_sent": index + 1}
+        if index == 0:
+            progress["first_reply_id"] = receipt["result"]["message_id"]
+        if not _update(pane, session, topic, turn, **progress):
+            return
+    _update(pane, session, topic, turn, completed=True, observation=final)
 
 
 def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True):
@@ -373,7 +395,7 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
         conversation = ""
     idle = native_idle(status)
     if (native_accepts_input(status) and data.get("pane_to_pending", {}).get(pane)
-            and (not turn or not idle)):
+            and (not turn or not idle or turn.get("input_notice_sent"))):
         _submit_next(pane, session, topic, conversation, not idle, can_submit, submit)
         if turn:
             data = tg_sessions._load()
@@ -383,14 +405,16 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
     if turn["session"] != session:
         return
 
+    if turn.get("pending_reply"):
+        _send_final(pane, session, topic, turn, send)
+        return
     message_id = turn["message_id"]
     if status.get("tool_confirmation_pending") is True:
         if not turn.get("waiting_for_permission"):
-            _update(pane, session, topic, turn, waiting_for_permission=True)
+            _update(pane, session, topic, turn, waiting_for_permission=True, unconfirmed_idle_since=None)
         return
     if turn.get("waiting_for_permission"):
         _update(pane, session, topic, turn, waiting_for_permission=False, started_at=time.time())
-    elapsed = time.time() - turn["started_at"]
     expected = turn["conversation"]
     error = ""
     if turn.get("submit_failed"):
@@ -403,33 +427,48 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
     following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
     result = _read_turn(expected, turn, following) if expected else NativeResponse()
     settled = idle or result.closed
-    if not error and settled and result.terminal_status == "CANCELED":
+    terminal = settled or status.get("agent_state") == "error"
+    if not error and terminal and result.terminal_status == "CANCELED":
         error = "⚠️ Antigravity отменил этот запрос."
-    elif not error and settled and result.terminal_status == "FAILED":
+    elif not error and terminal and result.terminal_status == "FAILED":
         error = "⚠️ Antigravity завершил этот запрос с ошибкой. Подробности в терминале."
     elif not error and result.closed and not result.answer:
         error = "⚠️ Antigravity перешёл к следующему запросу без отдельного ответа на это сообщение."
-    elif not error and status.get("agent_state") == "error" and not result.closed:
+    elif (not error and status.get("agent_state") == "error"
+          and not (result.group or turn.get("input_confirmed"))):
         error = "⚠️ Antigravity сообщил об ошибке. Проверь запрос в терминале."
     if settled and result.answer and not error:
-        for index, (chunk, parse_mode, fallback) in enumerate(telegram_parts(result.answer)):
-            if index < turn["chunks_sent"]:
-                continue
-            receipt = _reply(send, pane, topic, message_id, chunk, parse_mode, fallback)
-            if not receipt:
-                return
-            progress = {"chunks_sent": index + 1}
-            if index == 0:
-                progress["first_reply_id"] = receipt.get("result", {}).get("message_id")
-            _update(pane, session, topic, turn, **progress)
-        _update(pane, session, topic, turn, completed=True, observation=result)
+        # Keep the exact answer and its native group until Telegram acknowledges
+        # every chunk, even if the CLI has since switched to a different chat.
+        pending_reply = {
+            "answer": result.answer, "group": list(result.group),
+            "input_step": result.input_step,
+            "input_offset": list(result.input_offset) if result.input_offset else None,
+        }
+        if _update(pane, session, topic, turn, pending_reply=pending_reply):
+            _send_final(pane, session, topic, turn, send)
         return
-    if turn.get("queued_while_working") and not error:
-        if not result.group and not idle and not turn.get("uncertain_submit"):
+    if not error:
+        if result.group or turn.get("input_confirmed"):
+            if not turn.get("input_confirmed"):
+                _update(pane, session, topic, turn, input_confirmed=True, unconfirmed_idle_since=None, input_notice_sent=False)
             return
-        _update(pane, session, topic, turn, queued_while_working=False, started_at=time.time())
-        elapsed = 0
-    if not error and (elapsed >= TURN_TIMEOUT or idle and not result.group and elapsed >= INPUT_TIMEOUT):
-        error = "⚠️ Не удалось подтвердить ответ Antigravity. Проверь запрос в терминале."
+        # A late transcript can still confirm this message. Only an observed
+        # later input in the same native FIFO can show that it was skipped.
+        if turn.get("input_notice_sent"):
+            if expected and following and _read_turn(expected, following[0], []).group:
+                error = "⚠️ Gemini принял следующее сообщение. В журнале CLI нет записи о получении этого."
+            else:
+                return
+        elif not idle:
+            if turn.get("unconfirmed_idle_since") is not None:
+                _update(pane, session, topic, turn, unconfirmed_idle_since=None)
+            return
+        elif turn.get("unconfirmed_idle_since") is None:
+            _update(pane, session, topic, turn, unconfirmed_idle_since=time.time())
+        elif time.time() - turn["unconfirmed_idle_since"] >= INPUT_NOTICE_DELAY:
+            notice = "Gemini ещё не подтвердил получение сообщения. Мост продолжает ждать. Можно проверить поле ввода в терминале."
+            if _reply(send, pane, topic, message_id, notice):
+                _update(pane, session, topic, turn, input_notice_sent=True)
     if error and _reply(send, pane, topic, message_id, error):
         _update(pane, session, topic, turn, observation=result)

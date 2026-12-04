@@ -309,13 +309,105 @@ class NativeDeliveryTests(unittest.TestCase):
         tg_sessions.queue_message(PANE, "follow up", 101)
         with patch.object(delivery.time, "time", return_value=100):
             self.pump(agent_state="working")
-        with patch.object(delivery.time, "time", return_value=100 + delivery.TURN_TIMEOUT + 1):
+        with patch.object(delivery.time, "time", return_value=100 + 8 * 3600):
             self.pump(agent_state="working", pending_input_count=1)
             self.send.assert_not_called()
             self.pump()
             self.send.assert_not_called()
             self.finish("follow up", 101, 105)
         self.send.assert_called_once_with("done", topic_id=TOPIC, reply_to=101, parse_mode="HTML")
+
+    def test_confirmed_input_waits_days_across_status_changes_and_log_rotation(self):
+        tg_sessions.queue_message(PANE, "slow", 101)
+        with patch.object(delivery.time, "time", return_value=100):
+            self.pump()
+            self.append("USER_INPUT", delivery.literal_prompt("slow", 101))
+            self.append("PLANNER_RESPONSE", None, tool_calls=[{"name": "build"}])
+            self.pump(agent_state="working")
+        with patch.object(delivery.time, "time", return_value=100 + 3 * 86400):
+            self.pump(agent_state="working")
+            self.pump(agent_state="error")
+            # A temporarily unavailable log does not undo an observed USER_INPUT.
+            archived = self.transcript.with_suffix(".old")
+            self.transcript.rename(archived)
+            self.pump()
+            with patch.object(delivery.time, "time", return_value=100 + 5 * 86400):
+                self.pump()
+            archived.rename(self.transcript)
+            self.send.assert_not_called()
+            self.append("PLANNER_RESPONSE", "late answer")
+            self.pump()
+            self.pump()
+        self.send.assert_called_once_with("late answer", topic_id=TOPIC, reply_to=101, parse_mode="HTML")
+        self.submit.assert_called_once()
+
+    def test_delayed_input_record_after_long_work_gets_a_full_idle_window(self):
+        tg_sessions.queue_message(PANE, "slow", 101)
+        with patch.object(delivery.time, "time", return_value=100):
+            self.pump()
+        with patch.object(delivery.time, "time", return_value=8 * 3600):
+            self.pump(agent_state="working")
+            self.pump()
+            self.send.assert_not_called()
+            self.finish("slow", 101, 105)
+        self.send.assert_called_once_with("done", topic_id=TOPIC, reply_to=101, parse_mode="HTML")
+
+    def test_idle_without_ack_notifies_once_and_late_transcript_still_delivers(self):
+        tg_sessions.queue_message(PANE, "first", 101)
+        with patch.object(delivery.time, "time", return_value=100):
+            self.pump()
+            self.pump()
+        with patch.object(delivery.time, "time", return_value=100 + 2 * 86400):
+            self.pump()
+            self.pump()
+            self.assertEqual(self.send.call_count, 1)
+            self.assertIn("продолжает ждать", self.send.call_args.args[0])
+            self.finish("first", 101, 105)
+            self.pump()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args, ("done",))
+        self.submit.assert_called_once()
+
+    def test_missing_input_does_not_block_a_subsequent_confirmed_request(self):
+        tg_sessions.queue_message(PANE, "missing", 101)
+        with patch.object(delivery.time, "time", return_value=100):
+            self.pump()
+            self.pump()
+        with patch.object(delivery.time, "time", return_value=200):
+            self.pump()
+            tg_sessions.queue_message(PANE, "received", 102)
+            self.pump()
+            self.assertEqual(self.submit.call_count, 2)
+            self.append("USER_INPUT", delivery.literal_prompt("received", 102))
+            self.append("PLANNER_RESPONSE", "second answer")
+            self.pump()
+            self.pump()
+        self.assertEqual(self.send.call_args.args, ("second answer",))
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 102)
+        self.assertFalse(tg_sessions._load()["pane_to_agy_turn"])
+
+    def test_unsent_final_chunks_survive_log_and_conversation_change(self):
+        tg_sessions.queue_message(PANE, "first", 101)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("first", 101))
+        self.append("PLANNER_RESPONSE", "a" * 5000)
+        self.send.side_effect = [
+            {"ok": True, "result": {"message_id": 104}},
+            {"ok": False},
+            {"ok": True, "result": {"message_id": 105}},
+        ]
+        self.pump()
+        self.transcript.unlink()
+        self.pump(conversation_id="ef748825-aa88-43db-a56e-64e37644e9fe", tool_confirmation_pending=True)
+        self.pump()
+        sent = self.send.call_args_list
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[1], sent[2])
+        self.assertNotEqual(sent[0], sent[2])
+        self.assertTrue(all(call.kwargs["reply_to"] == 101 for call in sent))
+        self.assertEqual(tg_sessions.get_pane(105), PANE)
+        self.assertFalse(tg_sessions._load()["pane_to_agy_turn"])
+        self.submit.assert_called_once()
 
     def test_initial_record_from_installed_watcher_accepts_queued_followup(self):
         tg_sessions.queue_message(PANE, "old", 101)
