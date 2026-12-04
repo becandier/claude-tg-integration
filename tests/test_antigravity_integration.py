@@ -74,6 +74,7 @@ class AntigravityRoutingTests(unittest.TestCase):
             input_buffers = {}
             pasted = {}
             submitted = []
+            trusted = []
 
             def publish_status(pane, *, session_id=conversation, pending_confirmation=False):
                 registration = tg_sessions._load()["pane_to_startup"][pane]
@@ -117,11 +118,21 @@ class AntigravityRoutingTests(unittest.TestCase):
                     session = live_panes.get(argv[argv.index("-t") + 1], "")
                     if argv[-1] == "#{session_name} #{cursor_y}":
                         stdout = f"{session} 0\n"
+                    elif argv[-1] == "#{session_name}\t#{pane_dead}\t#{pane_current_path}\t#{pane_start_command}":
+                        stdout = f"{session}\t0\t{project.resolve()}\t{shlex.quote(str(binary))} --settings\n"
                     else:
                         self.assertEqual(argv[-1], "#{session_name}")
                         stdout = session + "\n"
                 elif command == "capture-pane":
-                    stdout = "❯ Type / to see available commands\n"
+                    if "-J" in argv and not trusted:
+                        stdout = (
+                            f"Accessing workspace:\n\n  {project.resolve()}\n\n"
+                            "Do you trust the contents of this project?\n\n"
+                            "Antigravity CLI requires permission to read, edit, and execute files here.\n\n"
+                            "> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n"
+                        )
+                    else:
+                        stdout = "❯ Type / to see available commands\n"
                 elif command == "load-buffer":
                     input_buffers[argv[argv.index("-b") + 1]] = kwargs["input"]
                 elif command == "paste-buffer":
@@ -129,6 +140,11 @@ class AntigravityRoutingTests(unittest.TestCase):
                 elif command == "send-keys":
                     self.assertEqual(argv[-1], "Enter")
                     pane = argv[argv.index("-t") + 1]
+                    if pane not in pasted:
+                        self.assertEqual(trusted, [])
+                        self.assertEqual(pane, panes[0])
+                        trusted.append(pane)
+                        return subprocess.CompletedProcess(argv, 0, stdout, "")
                     prompt = pasted.pop(pane)
                     index = len(submitted)
                     self.assertEqual(prompt, expected_prompts[index])
@@ -154,6 +170,9 @@ class AntigravityRoutingTests(unittest.TestCase):
             def poll_batches():
                 yield [update(100, "/newgemini project")]
                 self.assertEqual(len(launches), 1)
+                self.assertEqual(submitted, [])
+                yield []  # Confirm the native workspace dialog before CLI reports readiness.
+                self.assertEqual(trusted, [panes[0]])
                 self.assertEqual(submitted, [])
                 publish_status(panes[0], session_id="")
                 yield []

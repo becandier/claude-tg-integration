@@ -2008,6 +2008,66 @@ def _native_startup_notice(pane_id, state, topic_id, text):
                 tg_sessions.save_route(message_id, pane_id)
 
 
+def _agy_status_allows_workspace_trust(status, session):
+    return not status or (
+        status.get("session") == session
+        and status.get("agent_state") == "initializing"
+        and not status.get("conversation_id")
+        and status.get("tool_confirmation_pending") is False
+        and not status.get("pending_input_count")
+    )
+
+
+def _confirm_agy_workspace_once(pane_id, state, topic_id):
+    """Confirm the native startup dialog for the project selected in Telegram."""
+    if (state.get("native") is not True or state.get("ready") or state.get("resume_id")
+            or state.get("workspace_trust_sent")):
+        return False
+    project = state.get("project")
+    if not project or not os.path.isabs(project) or not project.isprintable() or project != project.strip():
+        return False
+    data = tg_sessions._load()
+    if (data.get("pane_to_startup", {}).get(pane_id) != state
+            or data.get("pane_to_project", {}).get(pane_id) != project
+            or data.get("pane_to_agent", {}).get(pane_id) != AgentKind.ANTIGRAVITY.value
+            or data.get("pane_to_topic", {}).get(pane_id) != topic_id
+            or data.get("pane_to_session_id", {}).get(pane_id)):
+        return False
+    pane = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane_id,
+         "#{session_name}\t#{pane_dead}\t#{pane_current_path}\t#{pane_start_command}"],
+        capture_output=True, text=True,
+    )
+    fields = pane.stdout.rstrip("\n").split("\t", 3)
+    if pane.returncode or len(fields) != 4 or fields[:3] != [state["session"], "0", project]:
+        return False
+    try:
+        command = shlex.split(fields[3])
+    except ValueError:
+        return False
+    if not command or command[0] != state.get("launcher"):
+        return False
+    screen = subprocess.run(["tmux", "capture-pane", "-p", "-J", "-t", pane_id], capture_output=True, text=True)
+    lines = [line.strip() for line in screen.stdout.splitlines() if line.strip()]
+    if screen.returncode or lines != [
+        "Accessing workspace:",
+        project,
+        "Do you trust the contents of this project?",
+        "Antigravity CLI requires permission to read, edit, and execute files here.",
+        "> Yes, I trust this folder",
+        "No, exit",
+        "↑/↓ Navigate · enter Confirm",
+    ]:
+        return False
+    if not _agy_status_allows_workspace_trust(
+        tg_agy_status.native_status(pane_id), state.get("status_session") or state["session"],
+    ) or not tmux_send_keys(pane_id, "Enter"):
+        return False
+    state["workspace_trust_sent"] = True
+    tg_sessions.save_startup(pane_id, state)
+    return True
+
+
 def _poll_native_agy(pane_id, state, topic_id):
     if not agy_models.agy_pane_is_protected(state.get("launcher")):
         return
@@ -2024,6 +2084,9 @@ def _poll_native_agy(pane_id, state, topic_id):
             tg_sessions.save_startup(pane_id, state)
         return
     status = tg_agy_status.native_status(pane_id) or {}
+    if (_agy_status_allows_workspace_trust(status, status_session)
+            and _confirm_agy_workspace_once(pane_id, state, topic_id)):
+        return
     if status.get("session") != status_session:
         status = {}
     idle = tg_agy_delivery.native_idle(status)

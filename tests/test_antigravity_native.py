@@ -3,12 +3,14 @@ import json
 from pathlib import Path
 import shlex
 import sys
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import agent_runtime as runtime
 import tg_agy_status as status
+import tg_reply_watcher as watcher
 import tg_resume
 import tg_sessions
 
@@ -122,3 +124,83 @@ class NativeStatusTests(unittest.TestCase):
             status.main()
 
         self.assertEqual(status.native_status(PANE)["conversation_id"], SID)
+
+
+class NativeWorkspaceTrustTests(unittest.TestCase):
+    project = "/mock/project with spaces"
+    launcher = "/mock/protected launcher"
+    screen = f"""
+Accessing workspace:
+
+    {project}
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        routes = patch.object(tg_sessions, "SESSIONS_FILE", str(Path(temporary.name, "routes")))
+        routes.start()
+        self.addCleanup(routes.stop)
+        self.state = {
+            "session": SESSION, "project": self.project, "native": True, "started_at": watcher.time.time(),
+            "launcher": self.launcher,
+        }
+        tg_sessions.save_topic(PANE, 100)
+        tg_sessions.save_agent(PANE, "antigravity")
+        tg_sessions.save_project(PANE, self.project)
+        tg_sessions.save_startup(PANE, self.state)
+
+    def poll(self, *, screen=None, command=None, protected=True, live_status=None):
+        metadata = "\t".join((SESSION, "0", self.project, command or shlex.quote(self.launcher)))
+        output = {"display-message": metadata, "capture-pane": self.screen if screen is None else screen}
+
+        def tmux(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, output[argv[1]], "")
+
+        with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=protected), \
+                patch.object(watcher.tg_agy_status, "native_status", return_value=live_status or {}), \
+                patch.object(watcher.subprocess, "run", side_effect=tmux), \
+                patch.object(watcher, "tmux_send_keys", return_value=True) as keys:
+            watcher._poll_native_agy(PANE, dict(self.state), 100)
+            return keys.mock_calls
+
+    def test_confirms_workspace_once_after_validating_registered_pane(self):
+        status_at_trust = {"session": SESSION, "agent_state": "initializing", "tool_confirmation_pending": False}
+        self.assertEqual(self.poll(live_status=status_at_trust), [call(PANE, "Enter")])
+        self.assertEqual(self.poll(live_status=status_at_trust), [])
+        saved = tg_sessions._load()["pane_to_startup"][PANE]
+        self.assertTrue(saved["workspace_trust_sent"])
+
+    def test_rejects_modified_and_unrelated_screens(self):
+        for screen in (
+            self.screen.replace(self.project, self.project + "/other"),
+            self.screen.replace("> Yes, I trust this folder", "  Yes, I trust this folder")
+                       .replace("  No, exit", "> No, exit"),
+            self.screen.replace("  No, exit", ""),
+            self.screen + "tool permission approval\n",
+            "Confirm this tool execution? Yes / No",
+        ):
+            with self.subTest(screen=screen):
+                self.assertEqual(self.poll(screen=screen), [])
+
+    def test_requires_protected_command_and_rejects_history(self):
+        self.assertEqual(self.poll(protected=False), [])
+        self.assertEqual(self.poll(command="/mock/raw-cli"), [])
+        for live_status in (
+            {"session": SESSION, "agent_state": "tool_use", "tool_confirmation_pending": False},
+            {"session": SESSION, "agent_state": "initializing", "tool_confirmation_pending": True},
+            {"session": SESSION, "agent_state": "initializing", "tool_confirmation_pending": False,
+             "conversation_id": SID},
+        ):
+            self.assertEqual(self.poll(live_status=live_status), [])
+        tg_sessions.save_session_id(PANE, SID)
+        self.assertEqual(self.poll(), [])
