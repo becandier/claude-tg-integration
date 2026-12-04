@@ -102,21 +102,36 @@ def parse_permission(screen: str) -> PermissionPrompt | None:
     reasons = [i for i, row in enumerate(rows[:footer]) if row.startswith("Reason: ")]
     requests = [i for i, row in enumerate(rows[:footer]) if row == _REQUEST]
     questions = [i for i, row in enumerate(rows[:footer]) if row == _QUESTION]
-    if len(reasons) != 1 or len(requests) != 1 or len(questions) != 1:
+    if len(requests) != 1 or len(questions) != 1:
         return None
-    start, request, question = reasons[0], requests[0], questions[0]
-    if not start < request < question < footer:
+    request, question = requests[0], questions[0]
+    if not request < question < footer:
         return None
+
+    # An explicit permissions.ask rule opens the same picker with no Reason.
+    # Require the preceding native Command header in this variant so a clipped
+    # or partial reasoned prompt cannot acquire a different identity.
+    bare_request = (request >= 3 and rows[request - 3] == "Command"
+                    and re.fullmatch(r"─{3,}", rows[request - 2]) and not rows[request - 1])
+    reason = ""
+    if bare_request:
+        start = request - 3
+    else:
+        if len(reasons) != 1 or reasons[0] >= request:
+            return None
+        start = reasons[0]
+        reason_lines = rows[start:request]
+        reason_lines[0] = reason_lines[0][len("Reason: "):]
+        reason = " ".join(line.strip() for line in reason_lines).strip()
+        if not reason:
+            return None
     if any(unicodedata.category(char) in {"Cc", "Cf"} for row in rows[start:footer + 1] for char in row):
         return None
 
-    reason_lines = rows[start:request]
-    reason_lines[0] = reason_lines[0][len("Reason: "):]
-    reason = " ".join(line.strip() for line in reason_lines).strip()
     command_lines = rows[request + 1:question]
     while command_lines and not command_lines[-1]:
         command_lines.pop()
-    if not reason or not command_lines or not command_lines[0].startswith("  "):
+    if not command_lines or not command_lines[0].startswith("  "):
         return None
     # Retain significant internal whitespace and line boundaries. A resize that
     # reflows a command invalidates the old decision instead of guessing its meaning.

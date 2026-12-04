@@ -127,7 +127,7 @@ def _notice(prompt, token):
         text += "\nКоманда работает за пределами проекта."
     if re.search(r"\b(replaces?( or deletes?)?|deletes?|overwrites?|removes?) (pre-existing|existing) files\b", reason):
         text += "\nВозможна замена или удаление существующих файлов."
-    text += "\nПолная команда и причина запроса видны в терминале."
+    text += "\nПолная команда видна в терминале."
     return text, keyboard
 
 

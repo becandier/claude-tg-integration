@@ -35,6 +35,27 @@ class CommandPermissionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prompt.keys("allow")
 
+    def test_explicit_ask_without_reason_binds_only_the_visible_native_command(self):
+        bare = ("● Ran (touch elsewhere) (ctrl+o to expand)\n\nCommand\n" + "─" * 60 + "\n\n"
+                + MENU[MENU.index("Requesting permission for:"):]).replace(
+                    "env JOBS=4 /path/to/check.sh", "touch /tmp/test-sentinel")
+        prompt = parse_permission(bare)
+        self.assertIsNotNone(prompt)
+        self.assertEqual(prompt.reason, "")
+        self.assertEqual(prompt.command, "touch /tmp/test-sentinel")
+        self.assertEqual(prompt.keys(False), ("Down", "Down", "Down", "Enter"))
+        self.assertEqual(parse_permission(bare.replace("touch elsewhere", "touch other")).fingerprint,
+                         prompt.fingerprint)
+        self.assertNotEqual(parse_permission(bare.replace("touch /tmp/test-sentinel", "touch elsewhere")).fingerprint,
+                            prompt.fingerprint)
+        self.assertNotEqual(parse_permission(bare.replace("Requesting permission for:",
+                                                         "Reason: Cross-project edit\nRequesting permission for:")).fingerprint,
+                            prompt.fingerprint)
+        for incomplete in (bare.replace("Command\n", ""), bare.replace("─" * 60, ""),
+                           bare.replace("   touch /tmp/test-sentinel", ""), bare.replace("Requesting permission for:", "")):
+            with self.subTest(screen=incomplete):
+                self.assertIsNone(parse_permission(incomplete))
+
     def test_highlight_and_native_styling_do_not_change_identity(self):
         moved = MENU.replace("> 1.", "  1.").replace("  3.", "> 3.")
         styled = moved.replace("> 3.", "\x1b[94m> 3.").replace("(Persist to settings.json)", "(Persist to settings.json)\x1b[39m")
