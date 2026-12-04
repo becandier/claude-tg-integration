@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Let either agent request a meaningful Telegram topic title for its own pane."""
+"""Let an agent request a meaningful Telegram topic title for its own pane."""
 
 import argparse
 import os
@@ -50,7 +50,7 @@ def format_topic_name(agent, project, title, model=""):
     Пустые части опускаются вместе с разделителем: у старых сессий проект или
     тема могут быть ещё не известны.
     """
-    label = model_label(model) or ("Codex" if agent == "codex" else "Claude Code")
+    label = model_label(model) or {"codex": "Codex", "antigravity": "Antigravity"}.get(agent, "Claude Code")
     prefix = "🚀 " + " · ".join(
         part for part in (label, _truncate(_clean(project), 40)) if part
     )

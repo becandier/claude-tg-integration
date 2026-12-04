@@ -87,11 +87,12 @@ MEDIA_KINDS = (
 )
 
 # Импортируем shared-модуль
-sys.path.insert(0, os.path.expanduser("~/.claude/tg-integration"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tg_sessions
 import tg_resume
 import tg_stats
 import tg_rich
+import agy_models
 from tg_codex_submit_hook import PROMPT_MARKER, REACTION_READING, message_id_from_prompt
 from tg_topic_title import format_topic_name
 from agent_runtime import (
@@ -105,6 +106,7 @@ from agent_runtime import (
     parse_codex_effort_picker,
     parse_codex_model_picker,
     parse_newstart_args,
+    parse_project_callback,
     picker_navigation_keys,
     project_callback_data,
     resolve_project_dir,
@@ -282,6 +284,10 @@ def _safe_pane_id(pane_id):
 
 
 def media_dir_for_pane(pane_id):
+    if tg_sessions.get_agent(pane_id) == AgentKind.ANTIGRAVITY.value:
+        topic_id = tg_sessions.get_topic(pane_id)
+        if topic_id:
+            return os.path.join(MEDIA_DIR, f"antigravity-topic-{int(topic_id)}")
     return os.path.join(MEDIA_DIR, _safe_pane_id(pane_id))
 
 
@@ -850,14 +856,29 @@ def spawn_agent_session(launch_spec, topic_id):
         subprocess.run(["tmux", "kill-session", "-t", launch_spec.session_name], capture_output=True)
         return None, "❌ Сессия создана, но не удалось получить pane_id"
 
-    tg_sessions.save_topic(pane_id, topic_id)
+    previous_topic = tg_sessions.get_topic(pane_id)
+    if previous_topic and previous_topic != topic_id:
+        tg_sessions.cleanup_pane(pane_id)
     tg_sessions.save_agent(pane_id, launch_spec.agent.value)
     tg_sessions.save_project(pane_id, launch_spec.project_dir)
+    if launch_spec.agent is AgentKind.ANTIGRAVITY:
+        tg_sessions.save_model_settings(pane_id, launch_spec.model, launch_spec.effort)
+        tg_sessions.save_session_id(pane_id, launch_spec.resume_session_id)
+    tg_sessions.save_topic(pane_id, topic_id)
+    # Publish the unique session name last to release the worker.
+    if launch_spec.agent is AgentKind.ANTIGRAVITY:
+        tg_sessions.save_startup(pane_id, {"session": launch_spec.session_name})
     return pane_id, None
 
 
+def _agent_executable(agent):
+    if agent is AgentKind.ANTIGRAVITY:
+        return agy_models.agy_binary(), "agy"
+    return shutil.which(agent.value), agent.value
+
+
 def handle_newstart(msg, text):
-    """Создаёт новую tmux-сессию с Claude Code или Codex CLI."""
+    """Создаёт новую tmux-сессию с выбранным агентом."""
     agent, project = parse_newstart_args(text)
     user_msg_id = msg.get("message_id")
     src_topic = get_msg_topic(msg)
@@ -879,8 +900,8 @@ def handle_newstart(msg, text):
         tg_send(f"❌ Проект не найден: {project}", topic_id=src_topic, reply_to=user_msg_id)
         return
 
-    executable = agent.value
-    if shutil.which(executable) is None:
+    path, executable = _agent_executable(agent)
+    if not path:
         tg_send(
             f"❌ CLI не найден: {executable}",
             topic_id=src_topic,
@@ -890,7 +911,7 @@ def handle_newstart(msg, text):
 
     session_name = make_session_name(agent, time.time_ns())
     project_name = os.path.basename(project_dir)
-    agent_name = "Claude Code" if agent is AgentKind.CLAUDE else "Codex"
+    agent_name = agent.label
 
     tg_react(user_msg_id)
 
@@ -909,15 +930,25 @@ def handle_newstart(msg, text):
         close_topic(topic_id)
         return
 
-    response = tg_send(
-        f"⏳ {agent_name} запускается\nПроект: {project_name}\nСессия: {session_name}\nМодель: определяется после запуска",
-        topic_id=topic_id,
-    )
-    tg_sessions.save_startup(pane_id, {
-        "session": session_name, "project": project_dir,
-        "started_at": time.time(),
-        "message_id": response.get("result", {}).get("message_id"),
-    })
+    if agent is AgentKind.ANTIGRAVITY:
+        try:
+            tg_resume.refresh_pane(tg_sessions._load(), pane_id)
+        except OSError:
+            logger.exception("[Resume] failed to write Antigravity snapshot")
+        response = tg_send(
+            f"🚀 {agent_name} готов принимать сообщения\nПроект: {project_name}\nСессия: {session_name}",
+            topic_id=topic_id,
+        )
+    else:
+        response = tg_send(
+            f"⏳ {agent_name} запускается\nПроект: {project_name}\nСессия: {session_name}\nМодель: определяется после запуска",
+            topic_id=topic_id,
+        )
+        tg_sessions.save_startup(pane_id, {
+            "session": session_name, "project": project_dir,
+            "started_at": time.time(),
+            "message_id": response.get("result", {}).get("message_id"),
+        })
 
     if response.get("ok"):
         bot_msg_id = str(response["result"]["message_id"])
@@ -934,18 +965,21 @@ def handle_newstart(msg, text):
 RESUME_FAILURES = {
     tg_resume.NO_SESSION_ID: (
         "⚠️ Сессия этого топика завершилась, но её id не сохранился — "
-        "восстановить историю нельзя. Начни новую: /newclaude или /newcodex"
+        "восстановить историю нельзя. Начни новую: /newclaude, /newcodex или /newgemini"
     ),
     tg_resume.NO_PROJECT: "⚠️ Не могу восстановить сессию: каталог проекта не найден ({project})",
     tg_resume.NO_HISTORY: (
         "⚠️ Не могу восстановить сессию: история {session_id} не найдена на диске. "
-        "Начни новую: /newclaude или /newcodex"
+        "Начни новую: /newclaude, /newcodex или /newgemini"
     ),
 }
 
 
 def _resume_history_exists(record):
     """Журнал сессии на диске: без него `--resume` / `codex resume` завершится ошибкой."""
+    if record.get("agent") == AgentKind.ANTIGRAVITY.value:
+        # Antigravity validates its conversation when the worker invokes the CLI.
+        return True
     session_id = record["session_id"]
     if record.get("agent") == AgentKind.CODEX.value:
         return bool(tg_stats.find_codex_rollout(session_id))
@@ -956,19 +990,48 @@ def _resume_history_exists(record):
     return bool(glob.glob(os.path.join(tg_stats.CLAUDE_PROJECTS_DIR, "*", f"{session_id}.jsonl")))
 
 
-def _drop_stale_panes(topic_id):
-    """Убирает мёртвые pane'ы топика; возвращает их неотправленную очередь."""
+def _topic_pane_is_live(pane_id):
+    if not pane_exists(pane_id):
+        return False
     data = tg_sessions._load()
-    pending = []
-    for pane_id, tid in list(data.get("pane_to_topic", {}).items()):
-        if tid != int(topic_id) or pane_exists(pane_id):
-            continue
-        pending += data.get("pane_to_pending", {}).get(pane_id, [])
-        cleanup_media(pane_id)
+    if data.get("pane_to_agent", {}).get(pane_id) != AgentKind.ANTIGRAVITY.value:
+        return True
+    expected = data.get("pane_to_startup", {}).get(pane_id, {}).get("session")
+    if not expected:
+        return False
+    result = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name}"],
+        capture_output=True, text=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == expected
+
+
+def _move_stale_pane_queues(topic_id, new_pane):
+    """Переносит очередь при восстановлении, затем удаляет старые привязки."""
+    data = tg_sessions._load()
+    stale_panes = [
+        pane_id for pane_id, tid in data.get("pane_to_topic", {}).items()
+        if tid == int(topic_id) and pane_id != new_pane and not _topic_pane_is_live(pane_id)
+    ]
+    if not stale_panes:
+        return
+
+    def _transfer(data):
+        pending = data.setdefault("pane_to_pending", {})
+        items = pending.get(new_pane, [])
+        for pane_id in stale_panes:
+            items.extend(pending.pop(pane_id, []))
+        by_message = {item["message_id"]: item for item in items}
+        if by_message:
+            pending[new_pane] = [by_message[key] for key in sorted(by_message)]
+
+    tg_sessions._with_lock(_transfer)
+    for pane_id in stale_panes:
+        if data.get("pane_to_agent", {}).get(pane_id) != AgentKind.ANTIGRAVITY.value:
+            cleanup_media(pane_id)
         clear_pane_waiting(pane_id)
         tg_sessions.cleanup_pane(pane_id)
         logger.info(f"[Resume] dropped stale pane {pane_id} of topic {topic_id}")
-    return pending
 
 
 def restore_topic_session(topic_id, user_msg_id):
@@ -980,7 +1043,7 @@ def restore_topic_session(topic_id, user_msg_id):
     подряд не запускают вторую сессию, а встают в очередь первой.
     """
     pane_id = tg_sessions.get_pane_by_topic(topic_id)
-    if pane_id and pane_exists(pane_id):
+    if pane_id and _topic_pane_is_live(pane_id):
         return pane_id
 
     record = tg_resume.get(topic_id)
@@ -997,11 +1060,11 @@ def restore_topic_session(topic_id, user_msg_id):
     except ValueError:
         tg_send("⚠️ Не могу восстановить сессию: неизвестный тип агента", topic_id=topic_id)
         return ""
-    if shutil.which(agent.value) is None:
-        tg_send(f"❌ CLI не найден: {agent.value}", topic_id=topic_id, reply_to=user_msg_id)
+    path, executable = _agent_executable(agent)
+    if not path:
+        tg_send(f"❌ CLI не найден: {executable}", topic_id=topic_id, reply_to=user_msg_id)
         return ""
 
-    pending = _drop_stale_panes(topic_id)
     model, effort, late_effort = resume_cli_settings(
         agent, record.get("model", ""), record.get("effort", ""),
     )
@@ -1009,7 +1072,7 @@ def restore_topic_session(topic_id, user_msg_id):
     try:
         pane_id, error = spawn_agent_session(make_launch_spec(
             agent, session_name, record["project"],
-            resume_session_id=record["session_id"], model=model, effort=effort,
+            resume_session_id=record.get("session_id", ""), model=model, effort=effort,
         ), topic_id)
     except ValueError as e:
         pane_id, error = None, f"⚠️ Не могу восстановить сессию: {e}"
@@ -1017,40 +1080,47 @@ def restore_topic_session(topic_id, user_msg_id):
         tg_send(error, topic_id=topic_id, reply_to=user_msg_id)
         return ""
 
-    if record.get("model"):
-        tg_sessions.save_model(pane_id, record["model"])
-    if record.get("effort"):
-        tg_sessions.save_effort(pane_id, record["effort"])
-    tg_sessions.save_session_id(pane_id, record["session_id"])
+    _move_stale_pane_queues(topic_id, pane_id)
+    if agent is not AgentKind.ANTIGRAVITY:
+        if record.get("model"):
+            tg_sessions.save_model(pane_id, record["model"])
+        if record.get("effort"):
+            tg_sessions.save_effort(pane_id, record["effort"])
+        tg_sessions.save_session_id(pane_id, record.get("session_id", ""))
     if record.get("title"):
         def _title(data):
             data.setdefault("pane_to_title", {})[pane_id] = record["title"]
         tg_sessions._with_lock(_title)
     if record.get("topic_name"):
         tg_sessions.save_topic_name(pane_id, record["topic_name"])
-    for item in pending:
-        tg_sessions.queue_message(pane_id, item["text"], item["message_id"])
 
     project_name = os.path.basename(record["project"].rstrip("/"))
-    response = tg_send(
-        f"♻️ Восстанавливаю сессию…\nПроект: {project_name}\nСессия: {session_name}"
-        "\nСообщение отправлю, когда CLI будет готов.",
-        topic_id=topic_id,
-    )
-    tg_sessions.save_startup(pane_id, {
-        "session": session_name, "project": record["project"],
-        "started_at": time.time(),
-        "message_id": response.get("result", {}).get("message_id"),
-        "resume_session_id": record["session_id"],
-        "launch_model": model, "launch_effort": effort, "late_effort": late_effort,
-    })
+    if agent is AgentKind.ANTIGRAVITY:
+        response = tg_send(
+            f"♻️ {agent.label} готов принимать сообщения\nПроект: {project_name}\nСессия: {session_name}",
+            topic_id=topic_id,
+        )
+    else:
+        response = tg_send(
+            f"♻️ Восстанавливаю сессию…\nПроект: {project_name}\nСессия: {session_name}"
+            "\nСообщение отправлю, когда CLI будет готов.",
+            topic_id=topic_id,
+        )
+        tg_sessions.save_startup(pane_id, {
+            "session": session_name, "project": record["project"],
+            "started_at": time.time(),
+            "message_id": response.get("result", {}).get("message_id"),
+            "resume_session_id": record["session_id"],
+            "launch_model": model, "launch_effort": effort, "late_effort": late_effort,
+        })
+
     if response.get("ok"):
         tg_sessions.save_route(str(response["result"]["message_id"]), pane_id)
     tg_sessions.save_reply_to(pane_id, user_msg_id)
     open_terminal_with_tmux(session_name)
     logger.info(
         f"[Resume] agent={agent.value} session={session_name} pane={pane_id} "
-        f"topic={topic_id} resume={record['session_id']}"
+        f"topic={topic_id} resume={record.get('session_id', '')}"
     )
     return pane_id
 
@@ -1103,6 +1173,21 @@ def _has_nested_projects(path, depth=0):
     return result
 
 
+_project_callbacks = {}
+_PROJECT_CALLBACK_LIMIT = 4096
+
+
+def _project_callback(agent, project, action="start"):
+    callback = project_callback_data(agent, project, action)
+    if len(callback.encode("utf-8")) <= 64:
+        return callback
+    token = hashlib.sha256(callback.encode("utf-8")).hexdigest()[:32]
+    if token not in _project_callbacks and len(_project_callbacks) >= _PROJECT_CALLBACK_LIMIT:
+        _project_callbacks.pop(next(iter(_project_callbacks)))
+    _project_callbacks[token] = callback
+    return f"project:{token}"
+
+
 def _folder_keyboard(rel_path="", agent=AgentKind.CLAUDE):
     """Инлайн-клавиатура для папки (drill-down навигация).
 
@@ -1120,11 +1205,10 @@ def _folder_keyboard(rel_path="", agent=AgentKind.CLAUDE):
     # Кнопка "Назад" и "Выбрать эту папку" если не в корне
     if rel_path:
         parent = "/".join(rel_path.split("/")[:-1])
-        nav_prefix = "nav:codex:" if agent is AgentKind.CODEX else "nav:"
-        keyboard.append([{"text": "← Назад", "callback_data": f"{nav_prefix}{parent}"}])
+        keyboard.append([{"text": "← Назад", "callback_data": _project_callback(agent, parent, "nav")}])
         keyboard.append([{
             "text": "📌 Выбрать эту папку",
-            "callback_data": project_callback_data(agent, rel_path),
+            "callback_data": _project_callback(agent, rel_path),
         }])
 
     # Специальные кнопки только в корне
@@ -1132,11 +1216,11 @@ def _folder_keyboard(rel_path="", agent=AgentKind.CLAUDE):
         keyboard.append([
             {
                 "text": "🏠 Домашняя директория",
-                "callback_data": project_callback_data(agent, "__home__"),
+                "callback_data": _project_callback(agent, "__home__"),
             },
             {
                 "text": "🆕 ~/projects",
-                "callback_data": project_callback_data(agent, "__projects__"),
+                "callback_data": _project_callback(agent, "__projects__"),
             },
         ])
 
@@ -1165,29 +1249,23 @@ def _folder_keyboard(rel_path="", agent=AgentKind.CLAUDE):
             keyboard.append([
                 {
                     "text": f"📂 {entry}",
-                    "callback_data": project_callback_data(agent, entry_rel),
+                    "callback_data": _project_callback(agent, entry_rel),
                 },
                 {
                     "text": f"📁 {entry} →",
-                    "callback_data": (
-                        f"nav:codex:{entry_rel}"
-                        if agent is AgentKind.CODEX else f"nav:{entry_rel}"
-                    ),
+                    "callback_data": _project_callback(agent, entry_rel, "nav"),
                 },
             ])
             continue
         elif is_proj:
             row.append({
                 "text": f"📂 {entry}",
-                "callback_data": project_callback_data(agent, entry_rel),
+                "callback_data": _project_callback(agent, entry_rel),
             })
         elif has_nested:
             row.append({
                 "text": f"📁 {entry} →",
-                "callback_data": (
-                    f"nav:codex:{entry_rel}"
-                    if agent is AgentKind.CODEX else f"nav:{entry_rel}"
-                ),
+                "callback_data": _project_callback(agent, entry_rel, "nav"),
             })
         else:
             continue
@@ -1221,7 +1299,7 @@ def handle_projects(msg, agent=AgentKind.CLAUDE):
         return
 
     tg_send(
-        f"📁 Выбери проект для {'Codex' if agent is AgentKind.CODEX else 'Claude Code'}:",
+        f"📁 Выбери проект для {agent.label}:",
         topic_id=topic_id,
         reply_to=user_msg_id,
         reply_markup={"inline_keyboard": keyboard},
@@ -1246,11 +1324,11 @@ def handle_sessions(msg):
         name = parts[0]
         path = os.path.basename(parts[1]) if len(parts) > 1 else ""
         if is_managed_session(name):
-            label = "Codex" if name.startswith("codex-") else "Claude Code"
+            label = AgentKind(name.split("-", 1)[0]).label
             lines.append(f"▸ {label}: <code>{name}</code> — {path}")
 
     if len(lines) == 1:
-        lines.append("Нет сессий Claude Code или Codex")
+        lines.append("Нет сессий Claude Code, Codex или Antigravity")
 
     tg_send(
         "\n".join(lines),
@@ -1267,6 +1345,17 @@ def close_session(session_name):
         capture_output=True, text=True,
     )
     pane_id = result.stdout.strip().split("\n")[0] if result.stdout.strip() else None
+
+    if session_name.startswith(f"{AgentKind.ANTIGRAVITY.value}-"):
+        topic_id = tg_sessions.get_topic(pane_id) if pane_id else None
+        subprocess.run(["tmux", "kill-session", "-t", session_name], capture_output=True)
+        if pane_id:
+            cleanup_media(pane_id)
+            tg_sessions.cleanup_pane(pane_id)
+        if topic_id:
+            close_topic(topic_id)
+        logger.info(f"[Close] session {session_name} closed")
+        return
 
     # Закрываем Forum Topic до cleanup (после cleanup маппинг пропадёт)
     if pane_id:
@@ -1322,9 +1411,18 @@ def close_session_by_pane(pane_id):
         capture_output=True, text=True,
     )
     session_name = result.stdout.strip()
+    data = tg_sessions._load()
+    if data.get("pane_to_agent", {}).get(pane_id) == AgentKind.ANTIGRAVITY.value:
+        expected = data.get("pane_to_startup", {}).get(pane_id, {}).get("session")
+        if session_name != expected:
+            session_name = ""
     if session_name:
         close_session(session_name)
     else:
+        topic_id = tg_sessions.get_topic(pane_id)
+        if topic_id:
+            close_topic(topic_id)
+        cleanup_media(pane_id)
         tg_sessions.cleanup_pane(pane_id)
 
 
@@ -1366,7 +1464,7 @@ def handle_close(msg):
 
     if not keyboard:
         tg_send(
-            "📋 Нет активных сессий Claude Code или Codex",
+            "📋 Нет активных сессий Claude Code, Codex или Antigravity",
             topic_id=topic_id,
             reply_to=user_msg_id,
         )
@@ -1425,6 +1523,101 @@ CODEX_EFFORT_ROWS = [
 ]
 
 
+def _agy_settings(pane_id, setting, arg, *, callback=False, show_models=False):
+    """Validate a Telegram choice against the catalog and return content to render."""
+    model, effort = tg_sessions.get_model_settings(pane_id)
+    if setting == "model" and arg == "default":
+        tg_sessions.save_model_settings(pane_id, "", "")
+        model, effort = "", ""
+        arg = ""
+    project_dir = tg_sessions._load().get("pane_to_project", {}).get(pane_id) or None
+    try:
+        models = agy_models.list_models(cwd=project_dir)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.info("[Antigravity] Could not load model catalog: %s", exc)
+        if arg:
+            return "⚠️ Не удалось получить список моделей Antigravity", []
+        models = []
+
+    variants = agy_models.effort_variants(models, model)
+    if arg:
+        choices = models if setting == "model" else variants
+        if callback:
+            selected = next((choice for choice in choices if choice.token == arg), None)
+        elif setting == "model":
+            selected = next((choice for choice in choices if choice.slug.lower() == arg), None)
+        else:
+            selected = next((choice for choice in choices if choice.effort == arg), None)
+        if not selected:
+            if setting == "model":
+                return "⚠️ Модель недоступна. Открой /model для актуального списка", []
+            if not variants:
+                return "⚠️ Выбери модель с уровнями reasoning через /model", []
+            available = " · ".join(choice.effort for choice in variants)
+            return f"⚠️ Уровень недоступен. Доступно: {available}", []
+        model, effort = selected.slug, selected.effort
+        tg_sessions.save_model_settings(pane_id, model, effort)
+        variants = agy_models.effort_variants(models, model)
+
+    text = f"🤖 Модель Antigravity: {model or 'по умолчанию'}\n⚙️ Effort: {effort or 'по умолчанию'}"
+    keyboard = []
+    if setting == "model" or show_models:
+        keyboard.append([{
+            "text": ("✅ " if not model else "") + "По умолчанию",
+            "callback_data": "agy-model:default",
+        }])
+        keyboard.extend(
+            [{"text": (("✅ " if choice.slug == model else "") + choice.label)[:60],
+              "callback_data": f"agy-model:{choice.token}"}]
+            for choice in models
+        )
+    if variants:
+        buttons = [
+            {"text": ("✅ " if choice.slug == model else "") + choice.effort.title(),
+             "callback_data": f"agy-effort:{choice.token}"}
+            for choice in variants
+        ]
+        keyboard.extend(buttons[index:index + 3] for index in range(0, len(buttons), 3))
+    elif setting == "effort" and models:
+        text += "\nВыбери модель с уровнями reasoning через /model."
+    if not models:
+        text += "\n⚠️ Не удалось получить список моделей Antigravity"
+    return text, keyboard
+
+
+def _send_agy_settings(pane_id, topic_id, setting, arg):
+    text, keyboard = _agy_settings(pane_id, setting, arg)
+    markup = {"inline_keyboard": keyboard} if keyboard else None
+    tg_send(text, topic_id=topic_id, reply_markup=markup)
+
+
+def _handle_agy_settings_callback(cb_id, data, msg):
+    action, _, token = data.partition(":")
+    topic_id = get_msg_topic(msg)
+    pane_id = tg_sessions.get_pane_by_topic(topic_id) if topic_id else ""
+    response = {"callback_query_id": cb_id}
+    if (not pane_id or tg_sessions.get_agent(pane_id) != AgentKind.ANTIGRAVITY.value
+            or not pane_exists(pane_id)):
+        tg_api("answerCallbackQuery", {
+            **response, "text": "⚠️ Нет активной сессии Antigravity", "show_alert": True,
+        })
+        return
+    keyboard = (msg.get("reply_markup") or {}).get("inline_keyboard", [])
+    show_models = any(
+        button.get("callback_data", "").startswith("agy-model:")
+        for row in keyboard for button in row
+    )
+    text, keyboard = _agy_settings(
+        pane_id, action.removeprefix("agy-"), token or "-", callback=True,
+        show_models=show_models,
+    )
+    if not keyboard:
+        tg_api("answerCallbackQuery", {**response, "text": text, "show_alert": True})
+        return
+    tg_api("answerCallbackQuery", {**response, "text": "Настройки сохранены для следующего запроса"})
+    tg_edit(msg.get("message_id"), text, reply_markup={"inline_keyboard": keyboard})
+
+
 def _effort_keyboard(current, agent=AgentKind.CLAUDE):
     """Инлайн-клавиатура выбора эффорта; текущий уровень помечен галочкой."""
     rows = CODEX_EFFORT_ROWS if agent is AgentKind.CODEX else CLAUDE_EFFORT_ROWS
@@ -1477,10 +1670,13 @@ def handle_effort(msg, text):
         return
 
     agent = AgentKind(tg_sessions.get_agent(pane_id))
-    levels = CODEX_EFFORT_LEVELS if agent is AgentKind.CODEX else CLAUDE_EFFORT_LEVELS
-
     parts = text.split(maxsplit=1)
     arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    if agent is AgentKind.ANTIGRAVITY:
+        _send_agy_settings(pane_id, topic_id, "effort", arg)
+        return
+
+    levels = CODEX_EFFORT_LEVELS if agent is AgentKind.CODEX else CLAUDE_EFFORT_LEVELS
 
     if not arg:
         cur = _current_effort(pane_id, agent)
@@ -1601,8 +1797,13 @@ def _update_fingerprint(options):
 
 def queue_if_blocked(pane_id, text, message_id, topic_id):
     """Return True only when text may be delivered now; persist it otherwise."""
-    state = tg_sessions._load()
     agent = AgentKind(tg_sessions.get_agent(pane_id))
+    if agent is AgentKind.ANTIGRAVITY:
+        tg_sessions.queue_message(pane_id, text, message_id)
+        tg_react(message_id)
+        return False
+
+    state = tg_sessions._load()
     starting = pane_id in state.get("pane_to_startup", {})
     queued = bool(state.get("pane_to_pending", {}).get(pane_id))
     if not starting and not queued:
@@ -1625,6 +1826,8 @@ def check_starting_sessions():
             continue
         state = starting.get(pane_id)
         agent = AgentKind(tg_sessions.get_agent(pane_id))
+        if agent is AgentKind.ANTIGRAVITY:
+            continue
         topic_id = tg_sessions.get_topic(pane_id)
         output = _capture_pane(pane_id)
         if state and state.get("updating"):
@@ -1684,7 +1887,7 @@ def check_starting_sessions():
                 effort = terminal_effort(output, agent)
                 if effort:
                     tg_sessions.save_effort(pane_id, effort)
-                label = "Codex" if agent is AgentKind.CODEX else "Claude Code"
+                label = agent.label
                 if state.get("resume_session_id"):
                     label = f"♻️ {label} восстановлен и"
                 else:
@@ -1898,6 +2101,8 @@ def _model_keyboard(models, current):
 
 
 def _current_effort(pane_id, agent):
+    if agent is AgentKind.ANTIGRAVITY:
+        return tg_sessions.get_effort(pane_id)
     effort = terminal_effort(_capture_pane(pane_id), agent)
     if effort:
         tg_sessions.save_effort(pane_id, effort)
@@ -2068,6 +2273,8 @@ def _set_claude_model(pane_id, alias):
 def _session_model(pane_id, agent, screen):
     """Модель сессии. У Claude сохранённый выбор свежее приветственной шапки:
     после смены через /model шапка показывает прежнюю модель."""
+    if agent is AgentKind.ANTIGRAVITY:
+        return tg_sessions.get_model(pane_id)
     if agent is AgentKind.CLAUDE:
         return tg_sessions.get_model(pane_id) or terminal_model(screen, agent)
     return terminal_model(screen, agent) or tg_sessions.get_model(pane_id)
@@ -2104,6 +2311,9 @@ def handle_model(msg, text):
 
     parts = text.split(maxsplit=1)
     arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    if agent is AgentKind.ANTIGRAVITY:
+        _send_agy_settings(pane_id, topic_id, "model", arg)
+        return
 
     if not arg:
         effort = _current_effort(pane_id, agent)
@@ -2299,6 +2509,33 @@ def probe_codex_stats(pane_id):
     return stats
 
 
+def _antigravity_stats(pane_id):
+    model, effort = tg_sessions.get_model_settings(pane_id)
+    lines = [
+        f"📊 {AgentKind.ANTIGRAVITY.label}",
+        f"Модель: {model or 'по умолчанию'}",
+        f"Effort: {effort or 'по умолчанию'}",
+    ]
+    binary = agy_models.agy_binary()
+    if binary:
+        try:
+            result = subprocess.run(
+                [binary, "usage"],
+                cwd=tg_sessions._load().get("pane_to_project", {}).get(pane_id) or None,
+                stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("[Stats] Antigravity usage: %s", exc)
+        else:
+            usage = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout).strip()
+            if result.returncode == 0 and usage:
+                lines += ["", usage[:1750] + ("…" if len(usage) > 1750 else "")]
+                return "\n".join(lines)
+    lines += ["", "📈 Лимиты: данные недоступны"]
+    return "\n".join(lines)
+
+
 def handle_stats(msg):
     """`/stats` — контекст окна и лимиты плана для сессии текущего топика."""
     user_msg_id = msg.get("message_id")
@@ -2315,6 +2552,9 @@ def handle_stats(msg):
 
     agent = AgentKind(tg_sessions.get_agent(pane_id))
     tg_react(user_msg_id)
+    if agent is AgentKind.ANTIGRAVITY:
+        tg_send(_antigravity_stats(pane_id), topic_id=topic_id)
+        return
     probe = probe_codex_stats if agent is AgentKind.CODEX else probe_claude_stats
     stats = probe(pane_id)
     tg_send(tg_stats.render_stats(stats), topic_id=topic_id, parse_mode="Markdown")
@@ -2385,7 +2625,11 @@ def check_dead_panes():
         if not pane_exists(pane_id):
             # Снимок восстановления не трогаем: по нему следующее сообщение
             # в топике поднимет сессию с той же историей.
-            restorable = tg_resume.resume_decision(tg_resume.get(topic_id)) == tg_resume.RESTORE
+            record = tg_resume.get(topic_id)
+            restorable = tg_resume.resume_decision(record) == tg_resume.RESTORE
+            if restorable and record.get("agent") == AgentKind.ANTIGRAVITY.value:
+                # The next message will restore the worker and move any queued prompts.
+                continue
             tg_send(
                 "⚠️ Сессия завершилась" + (
                     ". Напиши сообщение — подниму её с той же историей." if restorable else ""
@@ -2539,6 +2783,16 @@ def handle_callback(callback_query):
     """Обработка нажатий инлайн-кнопок."""
     cb_id = callback_query.get("id")
     data = callback_query.get("data", "")
+    if data.startswith("project:"):
+        data = _project_callbacks.get(data.split(":", 1)[1])
+        if not data:
+            tg_api("answerCallbackQuery", {
+                "callback_query_id": cb_id,
+                "text": "⚠️ Список проектов устарел. Открой его заново.",
+                "show_alert": True,
+            })
+            return
+
     msg = callback_query.get("message", {})
 
     if data.startswith("startup:"):
@@ -2615,13 +2869,7 @@ def handle_callback(callback_query):
         tg_edit(chat_msg_id, f"{original_text}\n\n{label}")
         logger.info(f"[Callback] {label} -> pane {pane_id}")
     elif data.startswith("start:"):
-        payload = data[6:]
-        if payload.startswith("codex:"):
-            agent = AgentKind.CODEX
-            project = payload[6:]
-        else:
-            agent = AgentKind.CLAUDE
-            project = payload
+        agent, project = parse_project_callback(data[6:])
         # Защита от path traversal
         if ".." in project and project not in ("__home__", "__projects__"):
             tg_api("answerCallbackQuery", {
@@ -2635,16 +2883,14 @@ def handle_callback(callback_query):
             "callback_query_id": cb_id,
             "text": f"Запускаю {label}...",
         })
-        agent_arg = "codex " if agent is AgentKind.CODEX else ""
-        handle_newstart(msg, f"/newstart {agent_arg}{project}")
+        command = {
+            AgentKind.CLAUDE: "/newclaude",
+            AgentKind.CODEX: "/newcodex",
+            AgentKind.ANTIGRAVITY: "/newgemini",
+        }[agent]
+        handle_newstart(msg, f"{command} {project}")
     elif data.startswith("nav:"):
-        payload = data[4:]
-        if payload.startswith("codex:"):
-            agent = AgentKind.CODEX
-            rel_path = payload[6:]
-        else:
-            agent = AgentKind.CLAUDE
-            rel_path = payload
+        agent, rel_path = parse_project_callback(data[4:])
         if ".." in rel_path:
             tg_api("answerCallbackQuery", {
                 "callback_query_id": cb_id,
@@ -2687,6 +2933,8 @@ def handle_callback(callback_query):
             text = f"🔴 Сессия {session} закрыта"
 
         tg_edit(chat_msg_id, text)
+    elif data.startswith(("agy-model:", "agy-effort:")):
+        _handle_agy_settings_callback(cb_id, data, msg)
     elif data.startswith("effort:"):
         level = data.split(":", 1)[1]
         chat_msg_id = msg.get("message_id")
@@ -2701,6 +2949,9 @@ def handle_callback(callback_query):
             })
             return
         agent = AgentKind(tg_sessions.get_agent(pane_id))
+        if agent is AgentKind.ANTIGRAVITY:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+            return
         levels = CODEX_EFFORT_LEVELS if agent is AgentKind.CODEX else CLAUDE_EFFORT_LEVELS
         if level not in levels:
             tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
@@ -2745,6 +2996,9 @@ def handle_callback(callback_query):
             return
 
         agent = AgentKind(tg_sessions.get_agent(pane_id))
+        if agent is AgentKind.ANTIGRAVITY:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+            return
         if not set_session_model(pane_id, alias, agent):
             tg_api("answerCallbackQuery", {
                 "callback_query_id": cb_id,
@@ -2801,6 +3055,7 @@ def main():
     commands = json.dumps([
         {"command": "newcodex", "description": "🤖 Запустить Codex"},
         {"command": "newclaude", "description": "🟠 Запустить Claude Code"},
+        {"command": "newgemini", "description": "✦ Запустить Antigravity CLI"},
         {"command": "effort", "description": "⚙️ Эффорт активного агента"},
         {"command": "model", "description": "🤖 Модель активного агента"},
         {"command": "stats", "description": "📊 Контекст сессии и лимиты плана"},
@@ -2822,10 +3077,13 @@ def main():
         except Exception:
             logger.exception("[Startup] Cannot process startup or pending messages")
         session_data = tg_sessions._load()
-        waiting = bool(
-            session_data.get("pane_to_startup") or session_data.get("pane_to_pending")
+        agents = session_data.get("pane_to_agent", {})
+        waiting = (
+            any(agents.get(pane_id) != AgentKind.ANTIGRAVITY.value
+                for pane_id in set(session_data.get("pane_to_startup", {}))
+                | set(session_data.get("pane_to_pending", {})))
             or any(s.get("active") for s in session_data.get("pane_to_codex_progress", {}).values())
-            or "codex" in session_data.get("pane_to_agent", {}).values()
+            or AgentKind.CODEX.value in agents.values()
         )
         offset = get_offset()
         data = tg_api("getUpdates", {
@@ -2869,7 +3127,7 @@ def main():
 
             # Команды бота — убираем @bot_username суффикс (в группах: /cmd@botname args)
             cmd_text, command = parse_bot_command(msg.get("text", ""))
-            if command in ("/newstart", "/newcodex", "/newclaude"):
+            if command in ("/newstart", "/newcodex", "/newclaude", "/newgemini", "/newagy"):
                 try:
                     handle_newstart(msg, cmd_text)
                 except Exception as e:
@@ -2951,7 +3209,8 @@ def main():
 
             if topic_id:
                 pane_id = tg_sessions.get_pane_by_topic(topic_id)
-                if not (pane_id and pane_exists(pane_id)):
+                if not (pane_id and _topic_pane_is_live(pane_id)):
+                    pane_id = None
                     # Нет живого pane (перезагрузка, падение tmux): поднимаем
                     # сессию по снимку, сообщение встанет в очередь запуска.
                     try:
@@ -2969,7 +3228,9 @@ def main():
                 reply_to = msg.get("reply_to_message")
                 if reply_to and reply_to.get("from", {}).get("is_bot", False):
                     reply_msg_id = str(reply_to.get("message_id", ""))
-                    pane_id = tg_sessions.get_pane(reply_msg_id)
+                    candidate = tg_sessions.get_pane(reply_msg_id)
+                    if candidate and _topic_pane_is_live(candidate):
+                        pane_id = candidate
 
             if not pane_id:
                 if topic_id:
@@ -2985,6 +3246,8 @@ def main():
                     media_path = None
                     media_error = f"{media_size / 1024 / 1024:.0f} МБ, а Bot API отдаёт ботам максимум 20 МБ"
                 else:
+                    if tg_sessions.get_agent(pane_id) == AgentKind.ANTIGRAVITY.value:
+                        media_name = f"{user_msg_id}_{media_name}"
                     media_path = download_media(media_file_id, pane_id, media_name)
                     media_error = None if media_path else "Telegram не отдал файл (обычно он больше 20 МБ)"
 
@@ -3007,7 +3270,8 @@ def main():
 
             # Quick replies для permission-промптов (Do you want to make this edit?)
             lower = text.lower()
-            is_claude = tg_sessions.get_agent(pane_id) == AgentKind.CLAUDE.value
+            agent = AgentKind(tg_sessions.get_agent(pane_id))
+            is_claude = agent is AgentKind.CLAUDE
             if (
                 is_claude
                 and lower in ("y", "yes", "да", "1", "ок", "ok", "+")
@@ -3025,7 +3289,7 @@ def main():
             else:
                 # Правила ответа и переименования топика живут в скилле tg-chat,
                 # префикс служит его триггером.
-                text = agent_prompt(text, AgentKind.CLAUDE if is_claude else AgentKind.CODEX, user_msg_id)
+                text = agent_prompt(text, agent, user_msg_id)
                 if not queue_if_blocked(pane_id, text, user_msg_id, topic_id):
                     continue
                 logger.info("Reply: %s chars -> pane %s", len(text), pane_id)

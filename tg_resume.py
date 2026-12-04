@@ -135,12 +135,17 @@ def build_records(sessions, live_panes, previous, *, sessions_dir=CLAUDE_SESSION
             or sessions.get("pane_to_session_id", {}).get(pane_id, "")
             or (old.get("session_id", "") if old.get("agent") == agent else "")
         )
+        model = sessions.get("pane_to_model", {}).get(pane_id, "")
+        effort = sessions.get("pane_to_effort", {}).get(pane_id, "")
+        if agent != "antigravity":
+            model = model or old.get("model", "")
+            effort = effort or old.get("effort", "")
         record = {
             "agent": agent,
             "project": sessions.get("pane_to_project", {}).get(pane_id) or old.get("project", ""),
             "session_id": session_id,
-            "model": sessions.get("pane_to_model", {}).get(pane_id, "") or old.get("model", ""),
-            "effort": sessions.get("pane_to_effort", {}).get(pane_id, "") or old.get("effort", ""),
+            "model": model,
+            "effort": effort,
             "title": sessions.get("pane_to_title", {}).get(pane_id, "") or old.get("title", ""),
             "topic_name": sessions.get("pane_to_topic_name", {}).get(pane_id, "") or old.get("topic_name", ""),
         }
@@ -160,13 +165,19 @@ def refresh(sessions, live_panes, *, sessions_dir=CLAUDE_SESSIONS_DIR, now=None)
     _with_lock(_do)
 
 
+def refresh_pane(sessions, pane_id, session_name=""):
+    """Persist an Antigravity conversation as soon as the worker discovers it."""
+    refresh(sessions, {pane_id: session_name})
+
+
 def resume_decision(record, *, project_exists=os.path.isdir, history_exists=None):
     """Можно ли поднять сессию по записи снимка: одна из констант RESTORE/NO_*."""
     if not record:
         return NO_SNAPSHOT
     session_id = record.get("session_id") or ""
-    if not _SESSION_ID_RE.match(session_id):
-        return NO_SESSION_ID
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        if session_id or record.get("agent") != "antigravity":
+            return NO_SESSION_ID
     if not record.get("project") or not project_exists(record["project"]):
         return NO_PROJECT
     if history_exists is not None and not history_exists(record):

@@ -6,11 +6,21 @@ from enum import Enum
 import json
 import os
 import re
+import sys
 
 
 class AgentKind(str, Enum):
     CLAUDE = "claude"
     CODEX = "codex"
+    ANTIGRAVITY = "antigravity"
+
+    @property
+    def label(self) -> str:
+        return {
+            AgentKind.CLAUDE: "Claude Code",
+            AgentKind.CODEX: "Codex",
+            AgentKind.ANTIGRAVITY: "Antigravity CLI",
+        }[self]
 
 
 @dataclass(frozen=True)
@@ -35,7 +45,7 @@ class PickerOption:
     description: str = ""
 
 
-_SAFE_SESSION_RE = re.compile(r"^(?:claude|codex)-[a-zA-Z0-9_-]+$")
+_SAFE_SESSION_RE = re.compile(r"^(?:claude|codex|antigravity)-[a-zA-Z0-9_-]+$")
 _SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$")
 _CODEX_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 # Значения флага `claude --effort` (claude --help); ultracode флагом не задаётся.
@@ -53,6 +63,10 @@ def parse_newstart_args(text: str) -> tuple[AgentKind, str | None]:
     if command == "/newclaude":
         project = " ".join(args).strip() or None
         return AgentKind.CLAUDE, project
+    if command in ("/newgemini", "/newagy"):
+        return AgentKind.ANTIGRAVITY, " ".join(args) or None
+    if args and args[0].lower() in ("gemini", "agy", AgentKind.ANTIGRAVITY.value):
+        return AgentKind.ANTIGRAVITY, " ".join(args[1:]) or None
     if args and args[0].lower() == AgentKind.CODEX.value:
         project = " ".join(args[1:]).strip() or None
         return AgentKind.CODEX, project
@@ -65,13 +79,19 @@ def make_session_name(agent: AgentKind, timestamp: int) -> str:
 
 
 def is_managed_session(session_name: str) -> bool:
-    return session_name.startswith(("claude-", "codex-"))
+    return session_name.startswith(tuple(f"{agent.value}-" for agent in AgentKind))
 
 
-def project_callback_data(agent: AgentKind, project: str) -> str:
-    if agent is AgentKind.CODEX:
-        return f"start:codex:{project}"
-    return f"start:{project}"
+def project_callback_data(agent: AgentKind, project: str, action: str = "start") -> str:
+    prefix = "" if agent is AgentKind.CLAUDE else f"{agent.value}:"
+    return f"{action}:{prefix}{project}"
+
+
+def parse_project_callback(payload: str) -> tuple[AgentKind, str]:
+    prefix, separator, path = payload.partition(":")
+    if separator and prefix in (AgentKind.CODEX.value, AgentKind.ANTIGRAVITY.value):
+        return AgentKind(prefix), path
+    return AgentKind.CLAUDE, payload
 
 
 def resolve_project_dir(project: str, projects_root: str, home_dir: str) -> str:
@@ -294,6 +314,13 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
         raise ValueError("invalid session name")
     if not spec.project_dir:
         raise ValueError("project directory is required")
+    argv = [
+        "tmux", "new-session", "-d", "-s", spec.session_name,
+        "-c", spec.project_dir,
+    ]
+    if spec.agent is AgentKind.ANTIGRAVITY:
+        worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_antigravity.py")
+        return argv + [sys.executable, worker]
     if spec.model and not _SAFE_MODEL_RE.fullmatch(spec.model):
         raise ValueError("invalid model")
     efforts = _CLAUDE_EFFORTS if spec.agent is AgentKind.CLAUDE else _CODEX_EFFORTS
@@ -302,10 +329,6 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
     if spec.resume_session_id and not _RESUME_ID_RE.fullmatch(spec.resume_session_id):
         raise ValueError("invalid resume session id")
 
-    argv = [
-        "tmux", "new-session", "-d", "-s", spec.session_name,
-        "-c", spec.project_dir,
-    ]
     if spec.agent is AgentKind.CLAUDE:
         if spec.claude_launcher and not (
             os.path.isabs(spec.claude_launcher)
@@ -354,6 +377,8 @@ def resume_cli_settings(agent: AgentKind, model: str, effort: str) -> tuple[str,
     Claude хранит то алиас (`opus`), то подпись (`Fable 5.1`, `Opus 5 (1M context)`):
     подпись сводится к алиасу семейства, версия и размер окна при этом теряются.
     """
+    if agent is AgentKind.ANTIGRAVITY:
+        return model or "", effort or "", ""
     model = (model or "").strip()
     if model and not _SAFE_MODEL_RE.fullmatch(model):
         family = model.split()[0].lower() if agent is AgentKind.CLAUDE else ""

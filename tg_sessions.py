@@ -145,6 +145,25 @@ def get_model(pane_id):
     return data.get("pane_to_model", {}).get(pane_id, "")
 
 
+def get_model_settings(pane_id):
+    data = _load()
+    return (
+        data.get("pane_to_model", {}).get(pane_id, ""),
+        data.get("pane_to_effort", {}).get(pane_id, ""),
+    )
+
+
+def save_model_settings(pane_id, model, effort):
+    def _do(data):
+        for key, value in (("pane_to_model", model), ("pane_to_effort", effort)):
+            mapping = data.setdefault(key, {})
+            if value:
+                mapping[pane_id] = value
+            else:
+                mapping.pop(pane_id, None)
+    _with_lock(_do)
+
+
 def save_session_id(pane_id, session_id):
     """Id сессии CLI (Codex thread / Claude session) — для чтения журналов."""
     def _do(data):
