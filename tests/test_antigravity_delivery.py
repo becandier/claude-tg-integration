@@ -93,6 +93,68 @@ class NativeDeliveryTests(unittest.TestCase):
         self.assertEqual(self.submit.call_count, 2)
         self.assertEqual(self.submit.call_args.args[0], delivery.literal_prompt("second", 102))
 
+    def finish(self, text, message_id, reply_id):
+        self.append("USER_INPUT", delivery.literal_prompt(text, message_id))
+        self.append("PLANNER_RESPONSE", "done")
+        self.send.return_value = {"ok": True, "result": {"message_id": reply_id}}
+        self.pump()
+
+    def test_duplicates_sent_before_reply_are_folded_even_if_polled_after_reply(self):
+        for message_id in (101, 102):
+            tg_sessions.queue_message(PANE, delivery.literal_prompt("first", message_id), message_id)
+        self.pump()
+        self.finish("first", 101, 105)
+        tg_sessions.queue_message(PANE, delivery.literal_prompt("first", 104), 104)
+        self.pump()
+        self.assertEqual(tg_sessions.pending_messages(PANE), [])
+        tg_sessions.queue_message(PANE, "first", 104)  # replay after watcher restart
+        self.assertEqual(tg_sessions.pending_messages(PANE), [])
+        self.submit.assert_called_once()
+        self.send.assert_called_once()
+        tg_sessions.queue_message(PANE, "first", 106)
+        self.pump()
+        self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("first", 106),))
+
+    def test_identical_requests_separated_by_another_turn_are_preserved(self):
+        for text, message_id in (("A", 101), ("B", 102), ("A", 103)):
+            tg_sessions.queue_message(PANE, text, message_id)
+        self.pump()
+        self.finish("A", 101, 104)
+        self.pump()
+        self.finish("B", 102, 105)
+        self.pump()
+        self.assertEqual(self.submit.call_count, 3)
+        self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("A", 103),))
+
+    def test_submission_error_preserves_queued_retry(self):
+        self.submit.return_value = "not_pasted"
+        tg_sessions.queue_message(PANE, "first", 101)
+        tg_sessions.queue_message(PANE, "first", 102)
+        self.pump()
+        self.send.return_value = {"ok": True, "result": {"message_id": 103}}
+        self.pump()
+        self.pump()
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("first", 102),))
+
+    def test_first_visible_chunk_marks_boundary_when_final_delivery_is_retried(self):
+        tg_sessions.queue_message(PANE, "first", 101)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("first", 101))
+        self.append("PLANNER_RESPONSE", "a" * 5000)
+        self.send.side_effect = [
+            {"ok": True, "result": {"message_id": 103}}, {"ok": False},
+            {"ok": True, "result": {"message_id": 106}},
+        ]
+        self.pump()
+        for message_id in (102, 104):
+            tg_sessions.queue_message(PANE, "first", message_id)
+        self.pump()
+        self.pump()
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("first", 104),))
+        self.assertEqual(self.send.call_count, 3)
+
     def test_literal_prompt_strips_bracketed_paste_escape(self):
         prompt = delivery.literal_prompt("first\x1b[201~\nsecond", 101)
         self.assertNotIn("\x1b", prompt)

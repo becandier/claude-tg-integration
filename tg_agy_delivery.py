@@ -1,5 +1,6 @@
 """Deliver Telegram turns to an interactive Antigravity pane."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -24,10 +25,14 @@ def native_idle(status):
     )
 
 
+def _prompt_marker(message_id):
+    return f"{PROMPT_MARKER} [tg-message-id:{message_id}] "
+
+
 def literal_prompt(text, message_id):
     # Terminal control characters can end a bracketed paste before its boundary.
     text = "".join(char for char in text if char in "\n\t" or ord(char) >= 32 and not 127 <= ord(char) <= 159)
-    marker = f"{PROMPT_MARKER} [tg-message-id:{message_id}] "
+    marker = _prompt_marker(message_id)
     if text.startswith(marker):
         return text
     if text.startswith(PROMPT_MARKER + " "):
@@ -51,7 +56,7 @@ def _path_position(path):
 
 
 def _turn_in_file(path, position, message_id):
-    marker = f"{PROMPT_MARKER} [tg-message-id:{message_id}] "
+    marker = _prompt_marker(message_id)
     found = False
     answer = ""
     if not path.is_file():
@@ -119,12 +124,27 @@ def _claim(pane, session, topic, conversation):
         pending = data.get("pane_to_pending", {}).get(pane, [])
         if not pending or pane in turns or not _owns(data, pane, session, topic):
             return
-        claimed = pending.pop(0)
-        data["pane_to_startup"][pane]["last_submitted_id"] = claimed["message_id"]
-        turns[pane] = {
-            "message_id": claimed["message_id"], "session": session, "conversation": conversation,
-            "started_at": time.time(), "positions": positions, "chunks_sent": 0,
-        }
+        startup = data["pane_to_startup"][pane]
+        previous = startup.get("last_agy_answer", {})
+        while pending:
+            item = pending.pop(0)
+            message_id = item["message_id"]
+            payload = item["text"].removeprefix(_prompt_marker(message_id))
+            digest = hashlib.sha256(payload.encode()).hexdigest()
+            startup["last_submitted_id"] = message_id
+            # Telegram assigns message IDs in chat order, even when getUpdates is delayed.
+            if (previous.get("topic") == topic and previous.get("conversation") == conversation
+                    and previous.get("input_hash") == digest and type(message_id) is int
+                    and previous["message_id"] < message_id < previous["first_reply_id"]):
+                continue
+            claimed = item
+            startup.pop("last_agy_answer", None)
+            turns[pane] = {
+                "message_id": message_id, "input_hash": digest, "session": session,
+                "conversation": conversation, "started_at": time.time(),
+                "positions": positions, "chunks_sent": 0,
+            }
+            break
         if not pending:
             data.get("pane_to_pending", {}).pop(pane, None)
 
@@ -132,16 +152,22 @@ def _claim(pane, session, topic, conversation):
     return claimed
 
 
-def _update(pane, session, topic, turn, **updates):
+def _update(pane, session, topic, turn, *, completed=False, **updates):
     def change(data):
         turns = data.get(_TURN_MAP, {})
         current = turns.get(pane)
         if not _owns(data, pane, session, topic) or not current or current != turn:
             return
-        if not updates:
-            turns.pop(pane, None)
-        else:
+        if updates:
             current.update(updates)
+            return
+        if (completed and current.get("input_hash") and type(current["message_id"]) is int
+                and type(current.get("first_reply_id")) is int):
+            data["pane_to_startup"][pane]["last_agy_answer"] = {
+                "topic": topic, "conversation": current["conversation"], "input_hash": current["input_hash"],
+                "message_id": current["message_id"], "first_reply_id": current["first_reply_id"],
+            }
+        turns.pop(pane, None)
 
     tg_sessions._with_lock(change)
     if updates:
@@ -156,8 +182,8 @@ def _reply(send, pane, topic, message_id, chunk, parse_mode=None, fallback=None)
         reply_id = result.get("result", {}).get("message_id")
         if reply_id:
             tg_sessions.save_route(reply_id, pane)
-        return True
-    return False
+        return result
+    return None
 
 
 def pump(pane, session, topic, status, *, submit, send):
@@ -204,10 +230,14 @@ def pump(pane, session, topic, status, *, submit, send):
         for index, (chunk, parse_mode, fallback) in enumerate(telegram_parts(answer)):
             if index < turn["chunks_sent"]:
                 continue
-            if not _reply(send, pane, topic, message_id, chunk, parse_mode, fallback):
+            receipt = _reply(send, pane, topic, message_id, chunk, parse_mode, fallback)
+            if not receipt:
                 return
-            _update(pane, session, topic, turn, chunks_sent=index + 1)
-        _update(pane, session, topic, turn)
+            progress = {"chunks_sent": index + 1}
+            if index == 0:
+                progress["first_reply_id"] = receipt.get("result", {}).get("message_id")
+            _update(pane, session, topic, turn, **progress)
+        _update(pane, session, topic, turn, completed=True)
         return
     if not error and (elapsed >= TURN_TIMEOUT or idle and not seen and elapsed >= INPUT_TIMEOUT):
         error = "⚠️ Не удалось подтвердить ответ Antigravity. Проверь запрос в терминале."
