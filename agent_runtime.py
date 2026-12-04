@@ -346,7 +346,7 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
             agy_argv += ["--conversation", spec.resume_session_id]
         if spec.model:
             agy_argv += ["--model", spec.model]
-        if spec.effort:
+        if spec.effort and not agy_models.model_has_bundled_effort(spec.model):
             agy_argv += ["--effort", spec.effort]
         return argv + agy_argv
 

@@ -136,6 +136,7 @@ class AntigravityRoutingTests(unittest.TestCase):
                 patch.object(watcher, "_capture_pane") as capture, \
                 patch.object(watcher.subprocess, "run") as run:
             run.return_value.returncode = 0
+            run.return_value.stderr = ""
             run.return_value.stdout = "\x1b[32mGemini Pro: 75% remaining\x1b[0m\n"
             watcher.handle_stats({"message_thread_id": 101, "message_id": 14})
         self.assertEqual(run.call_args.args[0], ["/opt/agy", "usage"])

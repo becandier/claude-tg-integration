@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -245,6 +246,49 @@ class AgentKindTests(unittest.TestCase):
             text = stats.render_stats(stats.SessionStats(agent=kind.value))
             self.assertIn(title, text)
 
+
+
+class AntigravityStatsTests(unittest.TestCase):
+    denial = "Eligibility check failed: Your current account is not eligible for Antigravity"
+
+    def stats_for(self, stdout="", stderr="", returncode=1):
+        with patch.object(watcher.tg_sessions, "get_model_settings", return_value=("", "")), \
+                patch.object(watcher.tg_sessions, "_load", return_value={"pane_to_startup": {"%9": {"native": True}}}), \
+                patch.object(watcher.tg_agy_status, "native_status", return_value={
+                    "display_name": "Gemini Sample", "effort": "high",
+                }), patch.object(watcher.agy_models, "agy_binary", return_value="/guard/bin/agy"), \
+                patch.object(watcher.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], returncode, stdout, stderr,
+                )) as run:
+            report = watcher._antigravity_stats("%9")
+        self.assertEqual(run.call_args.args[0], ["/guard/bin/agy", "usage"])
+        self.assertIn("Gemini Sample", report)
+        self.assertIn("Effort: high", report)
+        return report
+
+    def test_exact_location_denial_uses_fixed_message_and_omits_raw_error(self):
+        message = self.denial + ", because it is not currently available in your location."
+        report = self.stats_for(stderr="internal credential marker\n\x1b[31mError: " + message + "\x1b[0m")
+        self.assertIn("Google отклонил запрос из-за регионального ограничения Antigravity", report)
+        self.assertNotIn("internal credential marker", report)
+        self.assertNotIn(message, report)
+
+    def test_exact_account_denial_uses_fixed_message(self):
+        report = self.stats_for(stdout=self.denial + ".")
+        self.assertIn("Google сообщает, что у аккаунта нет доступа к Antigravity", report)
+
+    def test_unknown_error_or_unrecognized_suffix_stays_generic(self):
+        for error in ("invalid credential marker", self.denial + ": private marker"):
+            with self.subTest(error=error):
+                report = self.stats_for(stderr=error)
+                self.assertIn("Лимиты: данные недоступны", report)
+                self.assertNotIn("Google сообщает", report)
+                self.assertNotIn(error, report)
+
+    def test_successful_usage_is_retained_and_stderr_ignored(self):
+        report = self.stats_for(stdout="quota available", stderr="private stderr", returncode=0)
+        self.assertIn("quota available", report)
+        self.assertNotIn("private stderr", report)
 
 if __name__ == "__main__":
     unittest.main()

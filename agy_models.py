@@ -68,7 +68,12 @@ def agy_pane_is_protected(launcher):
     return bool(resolved and launcher == resolved)
 
 
-def model_catalog(*, cwd=None):
+def model_has_bundled_effort(model):
+    """Known Gemini model variants encode the effort in their model slug."""
+    return bool(re.fullmatch(r"gemini-[0-9][a-z0-9.]*-[a-z0-9.-]+-(" + "|".join(_TIERS) + ")", model))
+
+
+def model_catalog(*, cwd=None, model=""):
     """Return a fresh catalog and its reported CLI selection, if available."""
     binary = agy_binary()
     if not binary:
@@ -76,8 +81,11 @@ def model_catalog(*, cwd=None):
     selected_label = ""
     with tempfile.TemporaryDirectory(prefix="claude-tg-agy-") as directory:
         log_file = Path(directory, "models.log")
+        args = [binary, "--log-file", str(log_file)]
+        if model:
+            args += ["--model", model]
         result = subprocess.run(
-            [binary, "--log-file", str(log_file), "models"], cwd=cwd, stdin=subprocess.DEVNULL,
+            [*args, "models"], cwd=cwd, stdin=subprocess.DEVNULL,
             capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=True,
         )
         # agy models lists every option without marking the selection in stdout.

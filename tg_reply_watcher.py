@@ -1586,34 +1586,82 @@ def _agy_empty_composer(pane_id, session):
     ))
 
 
+def _agy_restart_can_discard_startup(data, pane_id, startup, topic_id):
+    return (
+        data.get("pane_to_startup", {}).get(pane_id) == startup
+        and data.get("pane_to_agent", {}).get(pane_id) == AgentKind.ANTIGRAVITY.value
+        and bool(topic_id)
+        and data.get("pane_to_topic", {}).get(pane_id) == topic_id
+        and data.get("pane_to_project", {}).get(pane_id) == startup["project"]
+        and not startup.get("resume_id")
+        and not data.get("pane_to_session_id", {}).get(pane_id)
+        and not data.get("pane_to_agy_turn", {}).get(pane_id)
+        and not data.get("pane_to_pending", {}).get(pane_id)
+    )
+
+
+def _hold_agy_pane_for_retry(pane_id, startup):
+    previous = startup.get("migration_hold")
+    if previous is None:
+        option = subprocess.run(
+            ["tmux", "show-options", "-pqv", "-t", pane_id, "remain-on-exit"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if option.returncode:
+            return None
+        previous = option.stdout.strip()
+    result = subprocess.run(
+        ["tmux", "set-option", "-p", "-t", pane_id, "remain-on-exit", "on"],
+        capture_output=True, timeout=2,
+    )
+    return previous if result.returncode == 0 else None
+
+
+def _restore_agy_pane_exit_option(pane_id, option):
+    args = ["tmux", "set-option", "-p", "-t", pane_id]
+    args += ["remain-on-exit", option] if option else ["-u", "remain-on-exit"]
+    return subprocess.run(args, capture_output=True).returncode == 0
+
+
 def _switch_agy_native_model(pane_id, startup, target, *, use_default):
     data = tg_sessions._load()
     if data.get("pane_to_startup", {}).get(pane_id) != startup:
         return "⚠️ Состояние Antigravity изменилось. Повтори команду."
     status = tg_agy_status.native_status(pane_id)
+    retry_startup = not startup.get("ready")
+    topic_id = data.get("pane_to_topic", {}).get(pane_id)
     if (
-        not startup.get("ready") or status.get("agent_state") != "idle"
-        or status.get("tool_confirmation_pending") or status.get("pending_input_count")
+        status.get("agent_state") != "idle"
+        or status.get("tool_confirmation_pending") is not False or status.get("pending_input_count")
         or status.get("task_count") or data.get("pane_to_agy_turn", {}).get(pane_id)
     ):
         return "⏳ Дождись, пока Antigravity завершит работу и закроет диалоги."
 
     conversation = status.get("conversation_id", "")
     saved_conversation = data.get("pane_to_session_id", {}).get(pane_id, "")
+    if retry_startup and (conversation or not _agy_restart_can_discard_startup(data, pane_id, startup, topic_id)):
+        return "⚠️ Для повторного запуска Antigravity нужны пустая очередь и сессия без истории."
     if saved_conversation and saved_conversation != conversation:
         return "⚠️ Не удалось подтвердить, какую беседу нужно продолжить."
     model, effort = ("", "") if use_default else (target.slug, target.effort)
-    if _agy_status_matches(status, target) and tg_sessions.get_model_settings(pane_id) == (model, effort):
+    if not retry_startup and _agy_status_matches(status, target) and tg_sessions.get_model_settings(pane_id) == (model, effort):
         return ""
     generation = make_session_name(AgentKind.ANTIGRAVITY, time.time_ns())
     spec = LaunchSpec(
         AgentKind.ANTIGRAVITY, startup["session"], startup["project"],
         model=model, effort=effort, resume_session_id=conversation, status_session=generation,
     )
+    hold = None
     try:
         argv = build_launch_argv(spec)
+        if retry_startup and (argv[7] != startup.get("launcher") or not _agy_pane_matches_startup(pane_id, startup)):
+            return "⚠️ Не удалось подтвердить терминал и защищённый лаунчер Antigravity."
         if not _agy_empty_composer(pane_id, startup["session"]) or tg_agy_status.native_status(pane_id) != status:
             return "⏳ Закрой диалоги и освободи поле ввода Antigravity перед сменой модели."
+        if retry_startup:
+            hold = _hold_agy_pane_for_retry(pane_id, startup)
+            if hold is None:
+                return "⚠️ Не удалось сохранить терминал Antigravity на время перезапуска."
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.info("[Antigravity] Could not prepare native model switch: %s", exc)
         return "⚠️ Не удалось подготовить смену модели Antigravity."
@@ -1622,7 +1670,27 @@ def _switch_agy_native_model(pane_id, startup, target, *, use_default):
         "ready": False, "message_id": None, "resume_id": conversation, "notified": False,
         "launcher": argv[7],
     }
-    tg_sessions.save_startup(pane_id, restarting)
+    if retry_startup:
+        restarting.update(migration_hold=hold, message_id=startup.get("message_id"))
+        for key in ("startup_diagnosed", "workspace_trust_sent", "display_name", "live_effort"):
+            restarting.pop(key, None)
+        registered = False
+
+        def register(data):
+            nonlocal registered
+            if (not _agy_restart_can_discard_startup(data, pane_id, startup, topic_id)
+                    or data.get("pane_to_agy_status", {}).get(pane_id) != status):
+                return
+            data["pane_to_startup"][pane_id] = restarting
+            registered = True
+
+        tg_sessions._with_lock(register)
+        if not registered:
+            if "migration_hold" not in startup:
+                _restore_agy_pane_exit_option(pane_id, hold)
+            return "⚠️ Состояние Antigravity изменилось. Повтори команду."
+    else:
+        tg_sessions.save_startup(pane_id, restarting)
     try:
         result = subprocess.run(
             ["tmux", "respawn-pane", "-k", "-t", pane_id, *argv[5:]],
@@ -1633,11 +1701,17 @@ def _switch_agy_native_model(pane_id, startup, target, *, use_default):
         return "⚠️ Не удалось подтвердить запуск Antigravity с выбранной моделью."
     except OSError as exc:
         logger.info("[Antigravity] Could not switch native model: %s", exc)
-        tg_sessions.save_startup(pane_id, startup)
+        previous = {**startup, "migration_hold": hold} if retry_startup else startup
+        tg_sessions.save_startup(pane_id, previous)
         return "⚠️ Не удалось перезапустить Antigravity с выбранной моделью."
     if result.returncode:
-        tg_sessions.save_startup(pane_id, startup)
+        previous = {**startup, "migration_hold": hold} if retry_startup else startup
+        tg_sessions.save_startup(pane_id, previous)
         return "⚠️ Не удалось перезапустить Antigravity с выбранной моделью."
+
+    if retry_startup:
+        tg_sessions.save_model_settings(pane_id, model, effort)
+        return "⏳ Antigravity перезапущен в этом топике. Ожидаю подтверждения модели от CLI."
 
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -1678,10 +1752,13 @@ def _agy_settings(pane_id, setting, arg, *, callback=False, show_models=False):
         models, default = [], None
 
     status = tg_agy_status.native_status(pane_id) if native else {}
-    if native:
+    pending_startup = native and not startup.get("ready") and not (status.get("display_name") or status.get("model_id"))
+    if native and not pending_startup:
         active = next((choice for choice in models if _agy_status_matches(status, choice)), None)
-        model = active.slug if active else ""
-    variants = agy_models.effort_variants(models, model)
+        if active:
+            model = active.slug
+    variant_model = model or (default.slug if pending_startup and default else "")
+    variants = agy_models.effort_variants(models, variant_model)
     if use_default and native:
         if not default:
             return "⚠️ Не удалось определить модель CLI по умолчанию.", []
@@ -1716,18 +1793,24 @@ def _agy_settings(pane_id, setting, arg, *, callback=False, show_models=False):
             tg_sessions.save_model_settings(pane_id, model, effort)
         variants = agy_models.effort_variants(models, model)
 
-    if native:
+    if native and not pending_startup:
         effort = status.get("effort")
         model_line = _agy_live_model_line(status)
-    elif not model and default:
-        effort = default.effort
-    if not native:
-        model_line = _agy_model_line(model, default)
+    else:
+        if not model and default:
+            effort = default.effort
+        if pending_startup and model:
+            choice = next((choice for choice in models if choice.slug == model), None)
+            model_line = f"Сохранённая модель: {choice.label if choice else model}"
+        else:
+            model_line = _agy_model_line(model, default)
     text = f"🤖 {model_line}\n⚙️ Effort: {effort or ('не указан' if native else 'по умолчанию')}"
+    if pending_startup:
+        text += "\nCLI ещё не сообщил активную модель. Повторный выбор запускает CLI в этом топике, когда поле ввода и очередь пусты."
     keyboard = []
     if setting == "model" or show_models:
         keyboard.append([{
-            "text": ("✅ " if not native and not model else "") + "По умолчанию",
+            "text": ("✅ " if (not native or pending_startup) and not model else "") + "По умолчанию",
             "callback_data": "agy-model:default",
         }])
         keyboard.extend(
@@ -2018,6 +2101,22 @@ def _agy_status_allows_workspace_trust(status, session):
     )
 
 
+def _agy_pane_matches_startup(pane_id, startup):
+    pane = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane_id,
+         "#{session_name}\t#{pane_dead}\t#{pane_current_path}\t#{pane_start_command}"],
+        capture_output=True, text=True,
+    )
+    fields = pane.stdout.rstrip("\n").split("\t", 3)
+    if pane.returncode or len(fields) != 4 or fields[:3] != [startup["session"], "0", startup["project"]]:
+        return False
+    try:
+        command = shlex.split(fields[3])
+    except ValueError:
+        return False
+    return bool(command and command[0] == startup.get("launcher"))
+
+
 def _confirm_agy_workspace_once(pane_id, state, topic_id):
     """Confirm the native startup dialog for the project selected in Telegram."""
     if (state.get("native") is not True or state.get("ready") or state.get("resume_id")
@@ -2033,19 +2132,7 @@ def _confirm_agy_workspace_once(pane_id, state, topic_id):
             or data.get("pane_to_topic", {}).get(pane_id) != topic_id
             or data.get("pane_to_session_id", {}).get(pane_id)):
         return False
-    pane = subprocess.run(
-        ["tmux", "display-message", "-p", "-t", pane_id,
-         "#{session_name}\t#{pane_dead}\t#{pane_current_path}\t#{pane_start_command}"],
-        capture_output=True, text=True,
-    )
-    fields = pane.stdout.rstrip("\n").split("\t", 3)
-    if pane.returncode or len(fields) != 4 or fields[:3] != [state["session"], "0", project]:
-        return False
-    try:
-        command = shlex.split(fields[3])
-    except ValueError:
-        return False
-    if not command or command[0] != state.get("launcher"):
+    if not _agy_pane_matches_startup(pane_id, state):
         return False
     screen = subprocess.run(["tmux", "capture-pane", "-p", "-J", "-t", pane_id], capture_output=True, text=True)
     lines = [line.strip() for line in screen.stdout.splitlines() if line.strip()]
@@ -2104,20 +2191,38 @@ def _poll_native_agy(pane_id, state, topic_id):
         _native_startup_notice(pane_id, state, topic_id, ready)
         state["ready"] = True
         if "migration_hold" in state:
-            option = state["migration_hold"]
-            args = ["tmux", "set-option", "-p", "-t", pane_id]
-            args += ["remain-on-exit", option] if option else ["-u", "remain-on-exit"]
-            if subprocess.run(args, capture_output=True).returncode == 0:
+            if _restore_agy_pane_exit_option(pane_id, state["migration_hold"]):
                 state.pop("migration_hold")
         tg_sessions.save_startup(pane_id, state)
-    elif not state.get("ready") and not state.get("notified") and time.time() - state["started_at"] > 20:
-        _native_startup_notice(
-            pane_id, state, topic_id,
-            "⏳ Antigravity CLI ещё не готов. Проверь вход, диалоги или восстановление в терминале. "
-            "Сообщения сохранены.",
-        )
-        state["notified"] = True
-        tg_sessions.save_startup(pane_id, state)
+    elif not state.get("ready") and not state.get("startup_diagnosed") and time.time() - state["started_at"] > 20:
+        idle_without_model = idle and not model
+        if not state.get("notified") or idle_without_model:
+            notice = "⏳ Antigravity CLI ещё не готов. Сообщения сохранены."
+            if idle_without_model:
+                configured, configured_effort = tg_sessions.get_model_settings(pane_id)
+                try:
+                    _, selected = agy_models.model_catalog(cwd=state["project"], model=configured)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    selected = None
+                if selected and (not configured or selected.slug == configured):
+                    notice += f"\nВыбор подтверждён каталогом CLI: {selected.label}"
+                    if selected.effort:
+                        notice += f"\nEffort в конфигурации: {selected.effort}"
+                    elif configured_effort:
+                        notice += f"\nСохранённый effort: {configured_effort}"
+                elif configured:
+                    notice += f"\nСохранённая модель: {configured}"
+                    if configured_effort:
+                        notice += f"\nСохранённый effort: {configured_effort}"
+                result = _run_agy_usage(state["project"])
+                denial = _agy_usage_denial(result.stdout, result.stderr) if result else ""
+                notice += f"\n{denial or 'CLI ещё не сообщил активную модель.'}"
+                state["startup_diagnosed"] = True
+            else:
+                notice += "\nПроверь вход, диалоги или восстановление в терминале."
+            _native_startup_notice(pane_id, state, topic_id, notice)
+            state["notified"] = True
+            tg_sessions.save_startup(pane_id, state)
     if not state.get("ready"):
         return
     if model and (state.get("display_name"), state.get("live_effort")) != (model, effort):
@@ -2842,6 +2947,38 @@ def probe_codex_stats(pane_id):
     return stats
 
 
+_AGY_ACCOUNT_DENIAL = "Eligibility check failed: Your current account is not eligible for Antigravity"
+_AGY_REGION_DENIAL = _AGY_ACCOUNT_DENIAL + ", because it is not currently available in your location"
+_AGY_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _agy_usage_denial(stdout, stderr):
+    lines = {
+        line.strip().removeprefix("Error: ").removesuffix(".")
+        for line in _AGY_ANSI.sub("", stdout + "\n" + stderr).splitlines()
+    }
+    if _AGY_REGION_DENIAL in lines:
+        return "Google отклонил запрос из-за регионального ограничения Antigravity."
+    if _AGY_ACCOUNT_DENIAL in lines:
+        return "Google сообщает, что у аккаунта нет доступа к Antigravity."
+    return ""
+
+
+def _run_agy_usage(project_dir):
+    binary = agy_models.agy_binary()
+    if not binary:
+        return None
+    try:
+        return subprocess.run(
+            [binary, "usage"],
+            cwd=project_dir, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("[Stats] Antigravity usage: %s", exc)
+        return None
+
+
 def _antigravity_stats(pane_id):
     model, effort = tg_sessions.get_model_settings(pane_id)
     data = tg_sessions._load()
@@ -2861,22 +2998,16 @@ def _antigravity_stats(pane_id):
         model_line,
         f"Effort: {effort or 'по умолчанию'}",
     ]
-    binary = agy_models.agy_binary()
-    if binary:
-        try:
-            result = subprocess.run(
-                [binary, "usage"],
-                cwd=project_dir,
-                stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=5,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logger.warning("[Stats] Antigravity usage: %s", exc)
-        else:
-            usage = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout).strip()
-            if result.returncode == 0 and usage:
-                lines += ["", usage[:1750] + ("…" if len(usage) > 1750 else "")]
-                return "\n".join(lines)
+    result = _run_agy_usage(project_dir)
+    if result:
+        denial = _agy_usage_denial(result.stdout, result.stderr)
+        if denial:
+            lines += ["", f"📈 Лимиты недоступны. {denial}"]
+            return "\n".join(lines)
+        usage = _AGY_ANSI.sub("", result.stdout).strip()
+        if result.returncode == 0 and usage:
+            lines += ["", usage[:1750] + ("…" if len(usage) > 1750 else "")]
+            return "\n".join(lines)
     lines += ["", "📈 Лимиты: данные недоступны"]
     return "\n".join(lines)
 

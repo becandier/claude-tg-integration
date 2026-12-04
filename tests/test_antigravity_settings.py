@@ -24,7 +24,7 @@ class AgyCatalogTests(unittest.TestCase):
         stdout = "\n".join(f"{model.slug}\t{model.label}" for model in MODELS)
         def fake_models(argv, **kwargs):
             self.assertEqual(argv[:2], ["/bin/agy", "--log-file"])
-            self.assertEqual(argv[-1], "models")
+            self.assertEqual(argv[3:], ["--model", MODELS[1].slug, "models"])
             Path(argv[2]).write_text(
                 'I1204 15:01:07.820066     154 model_config_manager.go:375] '
                 'Propagating selected model override to backend: label="Gemini 4 Neon (Low)"\n',
@@ -34,7 +34,7 @@ class AgyCatalogTests(unittest.TestCase):
 
         with patch.object(agy_models, "agy_binary", return_value="/bin/agy"):
             with patch.object(agy_models.subprocess, "run", side_effect=fake_models) as run:
-                models, selected = agy_models.model_catalog(cwd="/project")
+                models, selected = agy_models.model_catalog(cwd="/project", model=MODELS[1].slug)
         self.assertEqual(MODELS, models)
         self.assertEqual(selected, MODELS[1])
         self.assertEqual(["low", "high"], [
@@ -132,11 +132,128 @@ class AgySettingsTests(unittest.TestCase):
         conversation = "12345678-abcd-ef01-2345-6789abcdef01"
         tg_sessions.save_session_id("%1", conversation)
         status = {
-            "session": registration["session"], "agent_state": "idle",
+            "session": registration["session"], "agent_state": "idle", "tool_confirmation_pending": False,
             "model_id": MODELS[0].label, "display_name": MODELS[0].label,
             "effort": "high", "conversation_id": conversation, **status_overrides,
         }
         return registration, status
+
+    def setup_unready(self, **status_overrides):
+        startup, _ = self.setup_native()
+        startup.update(ready=False, launcher="/guard/agy", message_id=88, startup_diagnosed=True,
+                       notified=True, workspace_trust_sent=True)
+        tg_sessions.save_project("%1", startup["project"])
+        tg_sessions.save_startup("%1", startup)
+        tg_sessions.save_session_id("%1", "")
+        tg_sessions.save_model_settings("%1", MODELS[0].slug, "high")
+        watcher.tg_agy_status.record_status("%1", startup["session"], {
+            "agent_state": "idle", **status_overrides,
+        })
+        return startup
+
+    def test_native_unready_menu_keeps_saved_model(self):
+        self.setup_unready()
+        watcher.handle_effort(self.msg, "/effort")
+        text = self.send.call_args.args[0]
+        self.assertIn("Сохранённая модель: Gemini 4 Neon (High)", text)
+        self.assertIn("CLI ещё не сообщил активную модель", text)
+        self.assertIn("Effort: high", text)
+
+    def test_selected_model_effort_or_default_restarts_in_same_pane(self):
+        for setting, choice, model, effort in (
+            ("model", MODELS[0].slug, MODELS[0].slug, "high"),
+            ("effort", "low", MODELS[1].slug, "low"),
+            ("model", "default", "", ""),
+        ):
+            with self.subTest(setting=setting, choice=choice):
+                startup = self.setup_unready()
+
+                def tmux(argv, **kwargs):
+                    if argv[1] == "display-message":
+                        output = f"{startup['session']}\t0\t{startup['project']}\t/guard/agy --settings 'old'\n"
+                    elif argv[1] == "show-options":
+                        output = ""
+                    elif argv[1] == "set-option":
+                        self.assertEqual(argv[-2:], ["remain-on-exit", "on"])
+                        output = ""
+                    else:
+                        self.assertEqual(argv[:8], [
+                            "tmux", "respawn-pane", "-k", "-t", "%1", "-c", "/project", "/guard/agy",
+                        ])
+                        self.assertNotIn("--conversation", argv)
+                        self.assertNotIn("--effort", argv)
+                        if model:
+                            self.assertEqual(argv[argv.index("--model") + 1], model)
+                        else:
+                            self.assertNotIn("--model", argv)
+                        current = tg_sessions._load()["pane_to_startup"]["%1"]
+                        self.assertNotEqual(current["status_session"], startup["session"])
+                        watcher.tg_agy_status.record_status(
+                            "%1", startup["session"], {"agent_state": "working"},
+                        )
+                        self.assertEqual(watcher.tg_agy_status.native_status("%1"), {})
+                        output = ""
+                    return subprocess.CompletedProcess(argv, 0, output, "")
+
+                with patch.object(watcher.agy_models, "agy_binary", return_value="/guard/agy"), \
+                        patch.object(watcher, "_agy_empty_composer", return_value=True), \
+                        patch.object(subprocess, "run", side_effect=tmux) as run:
+                    text, _ = watcher._agy_settings("%1", setting, choice)
+                self.assertIn("перезапущен в этом топике", text)
+                self.assertEqual([item.args[0][1] for item in run.call_args_list],
+                                 ["display-message", "show-options", "set-option", "respawn-pane"])
+                current = tg_sessions._load()["pane_to_startup"]["%1"]
+                self.assertFalse(current["ready"])
+                self.assertFalse(current["notified"])
+                self.assertEqual(current["migration_hold"], "")
+                self.assertEqual(current["message_id"], 88)
+                self.assertNotIn("startup_diagnosed", current)
+                self.assertNotIn("workspace_trust_sent", current)
+                self.assertEqual(tg_sessions.get_pane_by_topic(42), "%1")
+                self.assertEqual(tg_sessions.get_session_id("%1"), "")
+                self.assertEqual(self.selected(), (model, effort))
+
+    def test_unready_restart_never_replaces_busy_or_unverified_pane(self):
+        startup = self.setup_unready(tool_confirmation_pending=True)
+        with patch.object(subprocess, "run") as run:
+            watcher._agy_settings("%1", "model", MODELS[0].slug)
+        run.assert_not_called()
+
+        startup = self.setup_unready()
+        tg_sessions.queue_message("%1", "Queued request", 31)
+        with patch.object(subprocess, "run") as run:
+            watcher._agy_settings("%1", "model", MODELS[0].slug)
+        run.assert_not_called()
+        self.assertEqual(tg_sessions.pending_messages("%1")[0]["message_id"], 31)
+
+        tg_sessions.ack_message("%1", 31)
+        with patch.object(watcher.agy_models, "agy_binary", return_value="/guard/agy"), \
+                patch.object(watcher, "_agy_pane_matches_startup", return_value=True), \
+                patch.object(watcher, "_agy_empty_composer", return_value=False), \
+                patch.object(subprocess, "run") as run:
+            watcher._agy_settings("%1", "model", MODELS[0].slug)
+        run.assert_not_called()
+        self.assertEqual(tg_sessions._load()["pane_to_startup"]["%1"], startup)
+
+    def test_unready_card_distinguishes_catalog_selection_from_backend(self):
+        registration, _ = self.setup_native()
+        start = {**registration, "ready": False, "started_at": 1, "notified": True}
+        tg_sessions.save_startup("%1", start)
+        tg_sessions.save_model_settings("%1", MODELS[0].slug, "high")
+        self.catalog.return_value = (MODELS, MODELS[0])
+        usage = subprocess.CompletedProcess([], 1, "", watcher._AGY_REGION_DENIAL + ".")
+        status = {"session": start["session"], "agent_state": "idle", "tool_confirmation_pending": False}
+        with patch.object(watcher.tg_agy_status, "native_status", return_value=status), \
+                patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \
+                patch.object(watcher, "_run_agy_usage", return_value=usage), \
+                patch.object(watcher, "_native_startup_notice") as notice:
+            watcher._poll_native_agy("%1", start, 42)
+            watcher._poll_native_agy("%1", start, 42)
+        notice.assert_called_once()
+        self.assertIn("Выбор подтверждён каталогом CLI: Gemini 4 Neon (High)", notice.call_args.args[3])
+        self.assertIn("регионального ограничения Antigravity", notice.call_args.args[3])
+        self.assertFalse(start["ready"])
+        self.catalog.assert_called_once_with(cwd=start["project"], model=MODELS[0].slug)
 
     def test_native_model_menu_uses_active_tui_model(self):
         _, status = self.setup_native()
@@ -155,7 +272,7 @@ class AgySettingsTests(unittest.TestCase):
             self.assertEqual(argv[:8], ["tmux", "respawn-pane", "-k", "-t", "%1", "-c", "/project", "/bin/agy"])
             self.assertEqual(argv[argv.index("--conversation") + 1], status_before["conversation_id"])
             self.assertEqual(argv[argv.index("--model") + 1], expected.slug)
-            self.assertEqual(argv[argv.index("--effort") + 1], expected.effort)
+            self.assertNotIn("--effort", argv)
             new = tg_sessions._load()["pane_to_startup"]["%1"]
             status.update(session=new["status_session"], model_id=expected.label,
                           display_name=expected.label, effort=expected.effort)
