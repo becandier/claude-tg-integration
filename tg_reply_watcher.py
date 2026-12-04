@@ -91,6 +91,7 @@ sys.path.insert(0, os.path.expanduser("~/.claude/tg-integration"))
 import tg_sessions
 import tg_resume
 import tg_stats
+import tg_rich
 from tg_codex_submit_hook import PROMPT_MARKER, REACTION_READING, message_id_from_prompt
 from tg_topic_title import format_topic_name
 from agent_runtime import (
@@ -291,55 +292,25 @@ def safe_media_name(name, fallback):
     return name or fallback
 
 
-def rich_message_text(rich):
-    """Сводит rich_message (форматированное сообщение Telegram) к простому тексту.
+def rich_media_resolver(pane_id, msg_id):
+    """Скачивает медиа из блоков rich_message в каталог pane, возвращает строку для агента."""
+    counter = [0]
 
-    Блоки идут сверху вниз; списки получают свои метки («1.», «•»), вложенные
-    блоки — отступ. Неизвестные типы блоков не теряются: из них собираются
-    все строковые поля text.
-    """
-    lines = []
+    def resolve(kind, media, label, default_ext):
+        counter[0] += 1
+        label = label or media.get("file_name") or "Файл"
+        file_id = media.get("file_id")
+        if not file_id:
+            return f"[{label}]"
+        size = media.get("file_size")
+        if size and size > TG_DOWNLOAD_LIMIT:
+            return f"[{label}: не принят, {size / 1024 / 1024:.0f} МБ — Bot API отдаёт ботам максимум 20 МБ]"
+        ext = mimetypes.guess_extension(media.get("mime_type") or "") or default_ext
+        name = safe_media_name(media.get("file_name"), f"rich_{msg_id}_{counter[0]}_{kind}{ext}")
+        path = download_media(file_id, pane_id, name)
+        return f"[Файл ({label}): {path}]" if path else f"[{label}: Telegram не отдал файл]"
 
-    def text_of(value):
-        if isinstance(value, str):
-            return value
-        if isinstance(value, list):
-            return "".join(text_of(v) for v in value)
-        if isinstance(value, dict):
-            if "text" in value:
-                return text_of(value["text"])
-            return "".join(text_of(v) for v in value.get("items", value.get("blocks", [])))
-        return ""
-
-    def walk(blocks, indent=""):
-        for block in blocks or []:
-            if not isinstance(block, dict):
-                continue
-            if "items" in block and isinstance(block["items"], list):
-                for item in block["items"]:
-                    if not isinstance(item, dict):
-                        continue
-                    label = str(item.get("label") or "•")
-                    sub = []
-                    before = len(lines)
-                    walk(item.get("blocks"), indent + "   ")
-                    sub = [l.strip() for l in lines[before:]]
-                    del lines[before:]
-                    first = sub[0] if sub else text_of(item.get("text", ""))
-                    lines.append(f"{indent}{label} {first}".rstrip())
-                    lines.extend(f"{indent}   {l}" for l in sub[1:] if l)
-            elif isinstance(block.get("blocks"), list):
-                walk(block["blocks"], indent)
-            else:
-                text = text_of(block.get("text", ""))
-                if text:
-                    lines.append(f"{indent}{text}")
-
-    if isinstance(rich, dict):
-        walk(rich.get("blocks"))
-    elif isinstance(rich, list):
-        walk(rich)
-    return "\n".join(lines).strip()
+    return resolve
 
 
 def extract_media(msg, msg_id):
@@ -2949,8 +2920,10 @@ def main():
 
             # Текст, голосовое или медиа (фото/видео/GIF/кружок/аудио/документ)
             text = msg.get("text", "").strip()
-            if not text and msg.get("rich_message") is not None:
-                text = rich_message_text(msg["rich_message"])
+            rich = msg.get("rich_message")
+            if not text and rich is not None:
+                # Предварительный текст без скачивания: файлы качаем, когда известен pane.
+                text = tg_rich.rich_message_to_markdown(rich)
             voice = msg.get("voice")
             user_msg_id = msg.get("message_id")
             media_file_id, media_name, media_size, media_label = extract_media(msg, user_msg_id)
@@ -3002,6 +2975,9 @@ def main():
                 if topic_id:
                     logger.info(f"No pane for topic={topic_id}")
                 continue
+
+            if rich is not None and not msg.get("text"):
+                text = tg_rich.rich_message_to_markdown(rich, rich_media_resolver(pane_id, user_msg_id))
 
             # Скачиваем медиафайл если есть
             if media_file_id:
