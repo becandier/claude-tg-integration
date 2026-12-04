@@ -26,7 +26,7 @@ class NativeComposerTests(unittest.TestCase):
     MARKER = "\x1b[94m>\x1b[39m "
 
     def empty(self, line, *, column=2, above=None, below=None):
-        metadata = subprocess.CompletedProcess([], 0, f"{SESSION} 1 {column}\n")
+        metadata = subprocess.CompletedProcess([], 0, f"{SESSION} 1 {column} 0\n")
         screen = "\n".join([self.BORDER if above is None else above, self.MARKER + line,
                             self.BORDER if below is None else below])
         with patch.object(subprocess, "run", return_value=metadata), \
@@ -50,6 +50,181 @@ class NativeComposerTests(unittest.TestCase):
         self.assertFalse(self.empty("\x1b[90m" + self.HINT, column=5))
         self.assertFalse(self.empty("", below="  second line of draft"))
         self.assertFalse(self.empty("", above="Choose a model"))
+
+    def test_only_editor_text_can_trigger_a_draft_notice(self):
+        for text, copy, footer, expected in (
+            ("д", 0, "Carbon High", "draft"),
+            ("д", 1, "Carbon High", "unavailable"),
+            ("Yes, run command", 0, "↑/↓ Navigate · enter Confirm", "unavailable"),
+            ("\x1b[90m" + self.HINT, 0, "", "empty"),
+            (watcher.PROMPT_MARKER + " pending paste", 0, "", "unavailable"),
+        ):
+            with self.subTest(expected=expected, footer=footer):
+                meta = subprocess.CompletedProcess([], 0, f"{SESSION} 1 2 {copy}\n")
+                screen = "\n".join([self.BORDER, self.MARKER + text, self.BORDER, footer])
+                with patch.object(subprocess, "run", return_value=meta), patch.object(watcher, "_capture_pane", return_value=screen):
+                    self.assertEqual(watcher._agy_composer_state(PANE, SESSION), expected)
+
+    def pasted(self, lines, text, *, copy_mode=0):
+        meta = subprocess.CompletedProcess([], 0, f"{SESSION} {len(lines)} 4 {copy_mode}\n")
+        screen = "\n".join([self.BORDER, self.MARKER + lines[0], *lines[1:], self.BORDER])
+        with patch.object(subprocess, "run", return_value=meta), patch.object(watcher, "_capture_pane", return_value=screen):
+            return watcher._agy_pasted_composer(PANE, SESSION, text)
+
+    def test_submit_guard_recognizes_exact_multiline_wrapped_and_large_selection(self):
+        text = "[TG] hello world\n   всё ок"
+        self.assertTrue(self.pasted(["[TG] hello", "  world", "     всё ок"], text))
+        self.assertTrue(self.pasted(["[TG] hel", "  lo world", "     всё ок"], text))
+        self.assertFalse(self.pasted(["[TG] hello", "  world", "     всё ок!", "  user draft"], text))
+        self.assertFalse(self.pasted(["[TG] hello", "  world"], text, copy_mode=1))
+        long_paste = "line\n" * 19 + "end"
+        self.assertTrue(self.pasted(["[Pasted text #4 +20 lines]"], long_paste))
+        self.assertFalse(self.pasted(["[Pasted text #4 +30 lines]"], long_paste))
+        self.assertTrue(self.pasted(["[Pasted text #1 1800 chars]"], "x" * 1800))
+        self.assertFalse(self.pasted(["[Pasted text #1 1800 chars] manual"], "x" * 1800))
+
+
+class NativeBusyInputTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.mock(tg_sessions, "SESSIONS_FILE", str(root / "sessions.json"))
+        self.mock(tg_resume, "RESUME_FILE", str(root / "resume.json"))
+        self.mock(watcher.tg_agy_delivery, "BRAIN_DIR", root / "brain")
+        self.mock(watcher.agy_models, "agy_pane_is_protected", return_value=True)
+        self.mock(watcher, "_agy_pane_matches_startup", return_value=True)
+        self.composer = self.mock(watcher, "_agy_composer_state", return_value="empty")
+        self.mock(watcher, "_agy_draft_wait", {})
+        self.own_draft = self.mock(watcher, "_agy_pasted_composer", return_value=True)
+        self.paste = self.mock(watcher, "_tmux_paste", return_value=True)
+        self.enter = self.mock(watcher, "tmux_send_keys", return_value=True)
+        self.mock(watcher, "tg_react")
+        self.mock(watcher.tg_agy_permission_bridge, "poll")
+        self.send = self.mock(watcher, "tg_send")
+        tg_sessions.save_topic(PANE, 100)
+        tg_sessions.save_agent(PANE, "antigravity")
+        tg_sessions.save_project(PANE, "/fixture/project")
+        tg_sessions.save_startup(PANE, {
+            "session": SESSION, "project": "/fixture/project", "launcher": "/fixture/agy",
+            "native": True, "ready": True,
+        })
+        self.report(0)
+
+    def mock(self, target, attribute, *args, **kwargs):
+        patcher = patch.object(target, attribute, *args, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def report(self, pending, **changes):
+        status.record_status(PANE, SESSION, {
+            "agent_state": "working", "tool_confirmation_pending": False, "conversation_id": SID,
+            "pending_input_count": pending, **changes,
+        })
+
+    def test_each_message_reaches_busy_cli_from_telegram_handler(self):
+        texts = ["first", "second", "third"]
+        for message_id, text in enumerate(texts, 1):
+            self.assertFalse(watcher.queue_if_blocked(PANE, text, message_id, 100))
+            self.report(message_id)
+        self.assertEqual(self.paste.call_args_list, [
+            call(PANE, watcher.tg_agy_delivery.literal_prompt(text, message_id), "tg-antigravity")
+            for message_id, text in enumerate(texts, 1)
+        ])
+        self.assertEqual(self.enter.call_args_list, [call(PANE, "Enter")] * 3)
+        self.assertFalse(tg_sessions._load().get("pane_to_pending", {}).get(PANE))
+        self.send.assert_not_called()
+
+    def test_preserves_existing_manual_draft_until_field_clears(self):
+        self.composer.return_value = "draft"
+        watcher.queue_if_blocked(PANE, "next", 2, 100)
+        self.paste.assert_not_called()
+        self.enter.assert_not_called()
+        self.assertEqual(tg_sessions._load()["pane_to_pending"][PANE][0]["message_id"], 2)
+        self.composer.return_value = "empty"
+        watcher._poll_native_agy(PANE, tg_sessions._load()["pane_to_startup"][PANE], 100)
+        self.enter.assert_called_once_with(PANE, "Enter")
+
+    def test_draft_notice_after_grace_once_per_queue_including_restart(self):
+        clock = self.mock(watcher.time, "monotonic", return_value=100)
+        self.composer.return_value = "draft"
+        self.send.return_value = {"ok": True}
+        watcher.queue_if_blocked(PANE, "first", 1, 100)
+        clock.return_value += 4
+        watcher.queue_if_blocked(PANE, "second", 2, 100)
+        self.send.assert_not_called()
+        clock.return_value += 3
+        state = tg_sessions._load()["pane_to_startup"][PANE]
+        watcher._poll_native_agy(PANE, state, 100)
+        self.assertIn("Отправь или очисти черновик", self.send.call_args.args[0])
+        self.assertEqual(self.send.call_args.kwargs, {"topic_id": 100})
+        watcher._agy_draft_wait.clear()
+        clock.return_value += 200
+        watcher.queue_if_blocked(PANE, "third", 3, 100)
+        clock.return_value += 20
+        watcher._poll_native_agy(PANE, state, 100)
+        self.send.assert_called_once()
+        self.enter.assert_not_called()
+        self.composer.return_value = "empty"
+        watcher._poll_native_agy(PANE, state, 100)
+        self.enter.assert_called_once_with(PANE, "Enter")
+
+    def test_manual_draft_does_not_hold_a_finished_answer(self):
+        delivery = watcher.tg_agy_delivery
+        self.send.return_value = {"ok": True, "result": {"message_id": 25}}
+        watcher.queue_if_blocked(PANE, "first", 1, 100)
+        self.composer.return_value = "draft"
+        watcher.queue_if_blocked(PANE, "second", 2, 100)
+        transcript, _ = delivery.transcript_paths(SID)
+        transcript.parent.mkdir(parents=True)
+        with transcript.open("w") as stream:
+            for kind, source, text in (
+                ("USER_INPUT", "USER_EXPLICIT", delivery.literal_prompt("first", 1)),
+                ("PLANNER_RESPONSE", "MODEL", "First answer"),
+                ("USER_INPUT", "USER_EXPLICIT", "next terminal turn"),
+            ):
+                stream.write(json.dumps({"type": kind, "source": source, "status": "DONE", "content": text}) + "\n")
+        watcher._poll_native_agy(PANE, tg_sessions._load()["pane_to_startup"][PANE], 100)
+        self.send.assert_called_once_with("First answer", topic_id=100, reply_to=1, parse_mode="HTML")
+        self.assertEqual(tg_sessions.pending_messages(PANE)[0]["message_id"], 2)
+
+    def test_draft_timer_restarts_after_permission_or_modal(self):
+        clock = self.mock(watcher.time, "monotonic", return_value=10)
+        state = tg_sessions._load()["pane_to_startup"][PANE]
+        self.composer.return_value = "draft"
+        watcher.queue_if_blocked(PANE, "next", 2, 100)
+        clock.return_value += 10
+        self.report(0, tool_confirmation_pending=True)
+        watcher._poll_native_agy(PANE, state, 100)
+        self.report(0)
+        self.composer.return_value = "unavailable"
+        watcher._poll_native_agy(PANE, state, 100)
+        clock.return_value += 10
+        self.composer.return_value = "draft"
+        watcher._poll_native_agy(PANE, state, 100)
+        self.send.assert_not_called()
+
+    def test_permission_arriving_after_paste_stops_enter_and_replay(self):
+        def show_permission(*args):
+            self.report(0, tool_confirmation_pending=True)
+            return True
+
+        self.own_draft.side_effect = show_permission
+        watcher.queue_if_blocked(PANE, "next", 2, 100)
+        watcher._poll_native_agy(PANE, tg_sessions._load()["pane_to_startup"][PANE], 100)
+        self.paste.assert_called_once()
+        self.enter.assert_not_called()
+
+    def test_session_replaced_during_paste_stops_enter(self):
+        def replace_session(*args):
+            state = tg_sessions._load()["pane_to_startup"][PANE]
+            tg_sessions.save_startup(PANE, {**state, "status_session": "antigravity-next"})
+            return True
+
+        self.paste.side_effect = replace_session
+        watcher.queue_if_blocked(PANE, "next", 2, 100)
+        self.paste.assert_called_once()
+        self.enter.assert_not_called()
 
 
 class NativeLaunchTests(unittest.TestCase):

@@ -116,8 +116,11 @@ class AntigravityRoutingTests(unittest.TestCase):
                         stdout = "\n".join(live_panes)
                 elif command == "display-message":
                     session = live_panes.get(argv[argv.index("-t") + 1], "")
-                    if argv[-1] == "#{session_name} #{cursor_y} #{cursor_x}":
-                        stdout = f"{session} 1 2\n"
+                    if argv[-1] == "#{session_name} #{cursor_y} #{cursor_x} #{pane_in_mode}":
+                        pane = argv[argv.index("-t") + 1]
+                        text = pasted.get(pane, "")
+                        lines = text.split("\n")
+                        stdout = f"{session} {len(lines)} {2 + len(lines[-1])} 0\n"
                     elif argv[-1] == "#{pane_in_mode}":
                         stdout = "0\n"
                     elif argv[-1] == "#{session_name}\t#{pane_dead}\t#{pane_current_path}\t#{pane_start_command}":
@@ -133,6 +136,9 @@ class AntigravityRoutingTests(unittest.TestCase):
                             "Antigravity CLI requires permission to read, edit, and execute files here.\n\n"
                             "> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n"
                         )
+                    elif (text := pasted.get(argv[argv.index("-t") + 1])):
+                        rows = text.split("\n")
+                        stdout = "\n".join(["──────", "> " + rows[0], *("  " + row for row in rows[1:]), "──────"])
                     else:
                         stdout = (
                             "──────\n\x1b[94m>\x1b[39m \x1b[90m"

@@ -348,7 +348,7 @@ class PermissionBridgeTests(unittest.TestCase):
         turn = {"session": SESSION, "conversation": SID, "message_id": 14,
                 "started_at": 1, "positions": {}, "chunks_sent": 0}
         tg_sessions._with_lock(lambda d: d.update(pane_to_agy_turn={PANE: turn}))
-        with patch.object(delivery, "_read_turn", return_value=(False, "")):
+        with patch.object(delivery, "_read_turn", return_value=delivery.NativeResponse()):
             delivery.pump(PANE, SESSION, TOPIC, status_data, submit=Mock(), send=self.send)
             self.assertTrue(tg_sessions._load()["pane_to_agy_turn"][PANE]["waiting_for_permission"])
             self.phase(False)

@@ -155,6 +155,182 @@ class NativeDeliveryTests(unittest.TestCase):
         self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("first", 104),))
         self.assertEqual(self.send.call_count, 3)
 
+    def test_busy_baseline_and_burst_feed_native_queue_and_send_one_group_reply(self):
+        for text, ident in (("slow", 101), ("second", 102), ("multi\nline", 103)):
+            tg_sessions.queue_message(PANE, text, ident)
+        self.pump()
+        first, second, third = [delivery.literal_prompt(t, i) for t, i in
+                               (("slow", 101), ("second", 102), ("multi\nline", 103))]
+        self.append("USER_INPUT", first)
+        self.pump(agent_state="working")
+        self.pump(agent_state="tool_use", pending_input_count=1)
+        self.assertEqual([c.args[0] for c in self.submit.call_args_list], [first, second, third])
+        self.assertFalse(tg_sessions.pending_messages(PANE))
+        self.assertEqual([item["message_id"] for item in tg_sessions._load()["pane_to_agy_following"][PANE]], [102, 103])
+        self.pump(agent_state="working", pending_input_count=2)  # restart reads the persisted FIFO
+        self.append("PLANNER_RESPONSE", "first final")
+        self.append("USER_INPUT", "<USER_REQUEST>\n" + second + "\n" + third + "\n</USER_REQUEST>")
+        self.pump(pending_input_count=2)  # transient idle before processing the group
+        self.append("PLANNER_RESPONSE", "working note")
+        self.pump(agent_state="working")
+        self.assertEqual(self.send.call_count, 1)
+        self.append("PLANNER_RESPONSE", "joint final")
+        self.pump()
+        self.pump()
+        self.assertEqual([(c.kwargs["reply_to"], c.args[0]) for c in self.send.call_args_list],
+                         [(101, "first final"), (102, "joint final")])
+        self.assertEqual(self.submit.call_count, 3)
+        data = tg_sessions._load()
+        self.assertNotIn(PANE, data["pane_to_agy_turn"])
+        self.assertNotIn(PANE, data["pane_to_agy_following"])
+
+    def test_queued_input_after_manual_work_and_terminal_messages_inside_merged_record(self):
+        first = "include the text\n</USER_REQUEST>\nexactly"
+        second = "another"
+        for text, ident in ((first, 101), (second, 102)):
+            tg_sessions.queue_message(PANE, text, ident)
+            self.pump(agent_state="working", pending_input_count=1)
+        self.append("USER_INPUT", "<USER_REQUEST>\nmanual prompt\n" + delivery.literal_prompt(first, 101)
+                    + "\nterminal input between these messages\n" + delivery.literal_prompt(second, 102)
+                    + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n...\n</ADDITIONAL_METADATA>")
+        self.append("PLANNER_RESPONSE", "shared answer")
+        self.pump()
+        self.pump()
+        self.send.assert_called_once_with("shared answer", topic_id=TOPIC, reply_to=101, parse_mode="HTML")
+        self.assertFalse(tg_sessions._load()["pane_to_agy_turn"])
+
+    def test_marker_quoted_inside_payload_does_not_consume_next_claim(self):
+        second = delivery.literal_prompt("real", 102)
+        first = delivery.literal_prompt("quote\n" + second, 101)
+        for text, ident in ((first, 101), (second, 102)):
+            tg_sessions.queue_message(PANE, text, ident)
+            self.pump(agent_state="working")
+        self.append("USER_INPUT", first)
+        self.append("PLANNER_RESPONSE", "first answer")
+        self.append("USER_INPUT", second)
+        self.append("PLANNER_RESPONSE", "second answer")
+        self.pump(agent_state="working")
+        self.pump()
+        self.assertEqual([(c.kwargs["reply_to"], c.args[0]) for c in self.send.call_args_list],
+                         [(101, "first answer"), (102, "second answer")])
+
+    def test_canceled_turn_then_manual_input_releases_backlog_and_keeps_manual_final_private(self):
+        for text, ident in (("slow", 101), ("follow up", 102)):
+            tg_sessions.queue_message(PANE, text, ident)
+            self.pump(agent_state="working")
+        self.append("USER_INPUT", delivery.literal_prompt("slow", 101), step_index=278)
+        self.append("PLANNER_RESPONSE", "", status="CANCELED", step_index=279)
+        self.append("USER_INPUT", "from terminal", step_index=280)
+        self.append("PLANNER_RESPONSE", "manual response", step_index=281)
+        self.pump(agent_state="working")
+        self.assertIn("отменил", self.send.call_args.args[0])
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 101)
+        self.assertEqual(tg_sessions._load()["pane_to_agy_turn"][PANE]["message_id"], 102)
+        self.pump()
+        self.assertEqual(self.send.call_count, 1)
+        self.append("USER_INPUT", delivery.literal_prompt("follow up", 102), step_index=282)
+        self.append("PLANNER_RESPONSE", "follow up final", step_index=283)
+        self.pump()
+        self.assertEqual(self.send.call_args.args, ("follow up final",))
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 102)
+
+    def test_failed_or_canceled_response_settles_at_idle_but_can_recover_during_tools(self):
+        for idx, status in enumerate(("CANCELED", "FAILED")):
+            with self.subTest(status=status):
+                msg = 101 + idx
+                tg_sessions.queue_message(PANE, status, msg)
+                self.pump()
+                self.append("USER_INPUT", delivery.literal_prompt(status, msg))
+                self.append("PLANNER_RESPONSE", None, status=status)
+                self.pump(agent_state="tool_use")
+                self.assertEqual(self.send.call_count, idx)
+                if status == "CANCELED":
+                    self.append("PLANNER_RESPONSE", None, tool_calls=[{"name": "tool"}])
+                    self.pump()
+                    self.assertEqual(self.send.call_count, idx)
+                    self.append("PLANNER_RESPONSE", "recovered")
+                self.pump()
+                self.assertEqual(self.send.call_args.kwargs["reply_to"], msg)
+                if status == "CANCELED":
+                    self.assertEqual(self.send.call_args.args, ("recovered",))
+                else:
+                    self.assertIn("ошибкой", self.send.call_args.args[0])
+                self.assertFalse(tg_sessions._load()["pane_to_agy_turn"])
+
+    def test_canceled_at_idle_with_no_subsequent_input_does_not_wait_for_timeout(self):
+        tg_sessions.queue_message(PANE, "stop me", 101)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("stop me", 101))
+        self.append("PLANNER_RESPONSE", "", status="CANCELED")
+        self.pump()
+        self.assertIn("отменил", self.send.call_args.args[0])
+        self.assertFalse(tg_sessions._load()["pane_to_agy_turn"])
+
+    def test_duplicate_waits_with_original_and_next_distinct_is_submitted(self):
+        for text, ident in (("A", 101), ("A", 102), ("B", 103)):
+            tg_sessions.queue_message(PANE, text, ident)
+        self.pump()
+        self.pump(agent_state="working")
+        self.assertEqual([c.args[0] for c in self.submit.call_args_list],
+                         [delivery.literal_prompt("A", 101), delivery.literal_prompt("B", 103)])
+        self.assertEqual(tg_sessions._load()["pane_to_agy_turn"][PANE]["repeats"][0]["message_id"], 102)
+        self.finish("A", 101, 105)
+        self.finish("B", 103, 106)
+        self.assertFalse(tg_sessions.pending_messages(PANE))
+        self.assertEqual(self.submit.call_count, 2)
+
+    def test_working_duplicate_becomes_retry_after_failure(self):
+        for text, ident in (("A", 101), ("A", 102), ("B", 103)):
+            tg_sessions.queue_message(PANE, text, ident)
+        self.pump(agent_state="working")
+        self.pump(agent_state="working")
+        self.pump(agent_state="error")
+        self.assertEqual([i["message_id"] for i in tg_sessions.pending_messages(PANE)], [102])
+        self.pump(agent_state="working")
+        self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("A", 102),))
+        self.assertEqual(tg_sessions._load()["pane_to_startup"][PANE]["last_submitted_id"], 103)
+
+    def test_draft_menu_or_changed_surface_before_paste_preserves_fifo(self):
+        for text, ident in (("first", 101), ("second", 102)):
+            tg_sessions.queue_message(PANE, text, ident)
+        delivery.pump(PANE, SESSION, TOPIC, self.status | {"agent_state": "working"},
+                      can_submit=lambda: False, submit=self.submit, send=self.send)
+        self.submit.assert_not_called()
+        self.submit.return_value = "defer"
+        self.pump(agent_state="working")
+        self.assertEqual([i["message_id"] for i in tg_sessions.pending_messages(PANE)], [101, 102])
+        self.submit.return_value = True
+        self.pump(agent_state="working")
+        self.pump(agent_state="working")
+        self.assertEqual([c.args[0] for c in self.submit.call_args_list[1:]], [
+            delivery.literal_prompt("first", 101), delivery.literal_prompt("second", 102)])
+
+    def test_queued_message_does_not_time_out_behind_work_started_in_terminal(self):
+        tg_sessions.queue_message(PANE, "follow up", 101)
+        with patch.object(delivery.time, "time", return_value=100):
+            self.pump(agent_state="working")
+        with patch.object(delivery.time, "time", return_value=100 + delivery.TURN_TIMEOUT + 1):
+            self.pump(agent_state="working", pending_input_count=1)
+            self.send.assert_not_called()
+            self.pump()
+            self.send.assert_not_called()
+            self.finish("follow up", 101, 105)
+        self.send.assert_called_once_with("done", topic_id=TOPIC, reply_to=101, parse_mode="HTML")
+
+    def test_initial_record_from_installed_watcher_accepts_queued_followup(self):
+        tg_sessions.queue_message(PANE, "old", 101)
+        self.pump()
+        tg_sessions._with_lock(lambda d: d["pane_to_agy_turn"][PANE].pop("payload_length"))
+        tg_sessions.queue_message(PANE, "new", 102)
+        self.pump(agent_state="working")
+        self.append("USER_INPUT", delivery.literal_prompt("old", 101))
+        self.append("PLANNER_RESPONSE", "old reply")
+        self.append("USER_INPUT", delivery.literal_prompt("new", 102))
+        self.pump(agent_state="working")
+        self.append("PLANNER_RESPONSE", "new reply")
+        self.pump()
+        self.assertEqual([c.kwargs["reply_to"] for c in self.send.call_args_list], [101, 102])
+
     def test_literal_prompt_strips_bracketed_paste_escape(self):
         prompt = delivery.literal_prompt("first\x1b[201~\nsecond", 101)
         self.assertNotIn("\x1b", prompt)

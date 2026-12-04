@@ -1582,39 +1582,101 @@ _AGY_COMPOSER_HINTS = (
 )
 
 
-def _agy_empty_composer(pane_id, session):
+def _agy_composer_at_cursor(pane_id, session):
     result = subprocess.run(
-        ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name} #{cursor_y} #{cursor_x}"],
+        ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name} #{cursor_y} #{cursor_x} #{pane_in_mode}"],
         capture_output=True, text=True, timeout=2,
     )
     fields = result.stdout.split()
-    if (result.returncode or len(fields) != 3 or fields[0] != session
+    if (result.returncode or len(fields) != 4 or fields[0] != session or fields[3] != "0"
             or not fields[1].isdigit() or not fields[2].isdigit()):
-        return False
-    row, column = map(int, fields[1:])
+        return None
+    row, column = map(int, fields[1:3])
     screen = _capture_pane(pane_id, styled=True).splitlines()
     if not 0 < row < len(screen) - 1:
-        return False
-    # In a multiline draft even a blank first line can have the cursor at Home.
-    if not all(_AGY_COMPOSER_BORDER.fullmatch(_AGY_ANSI.sub("", screen[i]).strip())
-               for i in (row - 1, row + 1)):
-        return False
-    line = _AGY_ANSI.sub("", screen[row])
+        return None
+
+    def border(i):
+        return _AGY_COMPOSER_BORDER.fullmatch(_AGY_ANSI.sub("", screen[i]).strip())
+
+    # After an ordinary paste the cursor is on the last editable row.
+    if not border(row + 1):
+        return None
+    footer = " ".join(_AGY_ANSI.sub("", item).lower() for item in screen[row + 2:row + 6])
+    if "↑/↓ navigate" in footer or "enter confirm" in footer or "enter select" in footer:
+        return None
+    top = next((i + 1 for i in range(row - 1, -1, -1) if border(i)), None)
+    if top is None:
+        return None
+    line = _AGY_ANSI.sub("", screen[top])
     marker = re.match(r" *[│┃]? *[❯›»>]", line)
-    if not marker or column != marker.end() + 1:
-        return False
-    hint = line[marker.end():].strip()
+    if not marker:
+        return None
+    return screen[top:row + 1], column, line, marker
+
+
+def _agy_composer_state(pane_id, session):
+    composer = _agy_composer_at_cursor(pane_id, session)
+    if not composer:
+        return "unavailable"
+    rows, column, line, marker = composer
+    content = line[marker.end():].strip()
     if line.lstrip().startswith(("│", "┃")):
-        hint = hint.removesuffix(line.lstrip()[0]).rstrip()
-    if not hint:
-        return True
-    # tmux renders native hints in bright black (SGR 90). Typed text can
-    # match the hint verbatim, including its cursor position after Home.
-    if "\x1b[90m" + hint not in screen[row]:
+        content = content.removesuffix(line.lstrip()[0]).rstrip()
+    if len(rows) == 1 and column == marker.end() + 1:
+        if not content:
+            return "empty"
+        # Native hints are rendered in bright black. A typed copy of the
+        # placeholder is still a draft, even with its cursor at Home.
+        if "\x1b[90m" + content in rows[0]:
+            if content in _AGY_COMPOSER_HINTS or (
+                content.endswith("...") and len(content) > 3
+                and any(full.startswith(content[:-3]) for full in _AGY_COMPOSER_HINTS)
+            ):
+                return "empty"
+    # Notify only for text in agy's normal blue input prompt. A menu,
+    # unfamiliar placeholder or our own in-flight paste can also block input.
+    if ("\x1b[94m>\x1b[39m" in rows[0] and content and "\x1b[90m" + content not in rows[0]
+            and not content.startswith((PROMPT_MARKER, "[Pasted text #", "│", "┃"))
+            and all(_AGY_ANSI.sub("", row).startswith("  ") for row in rows[1:])):
+        return "draft"
+    return "unavailable"
+
+
+def _agy_empty_composer(pane_id, session):
+    return _agy_composer_state(pane_id, session) == "empty"
+
+
+def _agy_pasted_composer(pane_id, session, text):
+    composer = _agy_composer_at_cursor(pane_id, session)
+    if not composer:
         return False
-    if hint.endswith("...") and len(hint) > 3:
-        return any(full.startswith(hint[:-3]) for full in _AGY_COMPOSER_HINTS)
-    return hint in _AGY_COMPOSER_HINTS
+    rows, _, line, marker = composer
+    first = line[marker.end():].removeprefix(" ")
+    if len(rows) == 1:
+        # agy replaces large bracketed pastes with one visible attachment.
+        chip = re.fullmatch(r"\[Pasted text #\d+ (?:\+(\d+) lines|(\d+) chars)\]", first)
+        if chip:
+            count, chars = chip.groups()
+            return (int(count) == text.count("\n") + 1 if count
+                    else int(chars) in (len(text), len(text.encode())))
+    rendered = [first]
+    for row in rows[1:]:
+        continuation = _AGY_ANSI.sub("", row)
+        if continuation and not continuation.startswith("  "):
+            return False
+        rendered.append(continuation[2:])
+    # tmux omits trailing spaces and agy can wrap at a word or inside it.
+    expected = text.replace("\t", "    ")
+    offset = 0
+    for part in rendered:
+        if not part:
+            continue
+        pos = expected.find(part, offset)
+        if pos < 0 or expected[offset:pos].strip(" \n"):
+            return False
+        offset = pos + len(part)
+    return not expected[offset:].strip(" \n")
 
 
 def _agy_restart_can_discard_startup(data, pane_id, startup, topic_id):
@@ -2172,6 +2234,11 @@ def queue_if_blocked(pane_id, text, message_id, topic_id):
             )
             return False
         tg_sessions.queue_message(pane_id, text, message_id)
+        if startup.get("native") and startup.get("ready"):
+            try:
+                _poll_native_agy(pane_id, startup, topic_id)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                logger.warning("Native Gemini input check interrupted for %s (%s)", pane_id, type(error).__name__)
         tg_react(message_id)
         return False
 
@@ -2273,6 +2340,44 @@ def _agy_permission_screen(pane_id, startup):
     return surface if mode.returncode == 0 and mode.stdout.strip() == "0" else ""
 
 
+_agy_draft_wait = {}
+
+
+def _notify_agy_draft(pane_id, session, topic_id, blocked):
+    if not blocked:
+        _agy_draft_wait.pop(pane_id, None)
+        return
+    pending = tg_sessions.pending_messages(pane_id)
+    if not pending or pending[0].get("draft_notice_sent"):
+        _agy_draft_wait.pop(pane_id, None)
+        return
+    message_id = pending[0]["message_id"]
+    key = (session, topic_id, message_id)
+    now = time.monotonic()
+    previous = _agy_draft_wait.get(pane_id)
+    if previous is None or previous[0] != key:
+        _agy_draft_wait[pane_id] = (key, now)
+        return
+    if now - previous[1] < 6:
+        return
+    _agy_draft_wait[pane_id] = (key, now)
+    response = tg_send(
+        "В терминале Gemini есть черновик. Сообщения из Telegram сохранены. "
+        "Отправь или очисти черновик — очередь продолжится автоматически.", topic_id=topic_id,
+    )
+    if response.get("ok"):
+        def mark(data):
+            items = data.get("pane_to_pending", {}).get(pane_id, [])
+            startup = data.get("pane_to_startup", {}).get(pane_id, {})
+            if ((startup.get("status_session") or startup.get("session")) == session
+                    and data.get("pane_to_topic", {}).get(pane_id) == topic_id
+                    and items and items[0]["message_id"] == message_id):
+                items[0]["draft_notice_sent"] = True
+
+        tg_sessions._with_lock(mark)
+        _agy_draft_wait.pop(pane_id, None)
+
+
 def _poll_native_agy(pane_id, state, topic_id):
     if not agy_models.agy_pane_is_protected(state.get("launcher")):
         return
@@ -2354,21 +2459,48 @@ def _poll_native_agy(pane_id, state, topic_id):
         except OSError:
             logger.exception("[Resume] failed to write Antigravity conversation")
 
+    def input_available():
+        data = tg_sessions._load()
+        current = data.get("pane_to_startup", {}).get(pane_id, {})
+        report = data.get("pane_to_agy_status", {}).get(pane_id, {})
+        return (
+            current.get("native") is True and current.get("ready") and current.get("session") == session
+            and (current.get("status_session") or session) == status_session
+            and current.get("launcher") == state.get("launcher") and current.get("project") == state["project"]
+            and data.get("pane_to_project", {}).get(pane_id) == state["project"]
+            and data.get("pane_to_topic", {}).get(pane_id) == topic_id
+            and data.get("pane_to_agent", {}).get(pane_id) == AgentKind.ANTIGRAVITY.value
+            and report.get("session") == status_session and tg_agy_delivery.native_accepts_input(report)
+            and (not conversation or report.get("conversation_id") == conversation)
+            and _agy_pane_matches_startup(pane_id, state)
+        )
+
+    composer = "unavailable"
+
+    def can_submit():
+        nonlocal composer
+        composer = _agy_composer_state(pane_id, session) if input_available() else "unavailable"
+        return composer == "empty"
+
     def submit(text):
+        if not can_submit():
+            return "defer"
         if not _tmux_paste(pane_id, text, "tg-antigravity"):
             return "not_pasted"
-        current = tg_agy_status.native_status(pane_id) or {}
-        if current.get("session") != status_session or not tg_agy_delivery.native_idle(current):
-            return False
-        return tmux_send_keys(pane_id, "Enter")
+        # A paste may render asynchronously. Only send Enter on our own draft,
+        # while the original topic still owns the same active CLI generation.
+        deadline = time.monotonic() + 0.8
+        while input_available():
+            if _agy_pasted_composer(pane_id, session, text):
+                return input_available() and tmux_send_keys(pane_id, "Enter")
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.03)
+        return False
 
     if status:
-        data = tg_sessions._load()
-        if (idle and data.get("pane_to_pending", {}).get(pane_id)
-                and not data.get("pane_to_agy_turn", {}).get(pane_id)
-                and not _agy_empty_composer(pane_id, session)):
-            return
-        tg_agy_delivery.pump(pane_id, session, topic_id, status, submit=submit, send=tg_send)
+        tg_agy_delivery.pump(pane_id, session, topic_id, status, submit=submit, send=tg_send, can_submit=can_submit)
+    _notify_agy_draft(pane_id, status_session, topic_id, composer == "draft")
 
 
 def check_starting_sessions():

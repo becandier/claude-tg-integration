@@ -1,5 +1,8 @@
 """Deliver Telegram turns to an interactive Antigravity pane."""
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -16,12 +19,20 @@ CONVERSATION_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.
 TURN_TIMEOUT = 30 * 60
 INPUT_TIMEOUT = 90
 _TURN_MAP = "pane_to_agy_turn"
+_FOLLOWING_MAP = "pane_to_agy_following"
 
 
 def native_idle(status):
     return (
         status.get("agent_state") == "idle" and status.get("tool_confirmation_pending") is False
         and not status.get("pending_input_count")
+    )
+
+
+def native_accepts_input(status):
+    return native_idle(status) or (
+        status.get("agent_state") in ("working", "tool_use")
+        and status.get("tool_confirmation_pending") is False
     )
 
 
@@ -55,12 +66,69 @@ def _path_position(path):
         return [0, 0]
 
 
-def _turn_in_file(path, position, message_id):
-    marker = _prompt_marker(message_id)
-    found = False
-    answer = ""
+def _tagged_span(request, record, start):
+    """Match the exact terminal payload so a marker quoted in user text cannot split a turn."""
+    marker = _prompt_marker(record["message_id"])
+    if not request.startswith(marker, start):
+        return None
+    size = record.get("payload_length")
+    if type(size) is not int:
+        return None  # Older bridge records can still match at the start of USER_INPUT.
+    start += len(marker)
+    end = start + size
+    if end > len(request) or (end < len(request) and request[end] != "\n"):
+        return None
+    if hashlib.sha256(request[start:end].encode()).hexdigest() != record["input_hash"]:
+        return None
+    return end
+
+
+def _tagged_end(request, record, offset):
+    marker = _prompt_marker(record["message_id"])
+    pos = request.find(marker, offset)
+    while pos >= 0:
+        if pos == 0 or request[pos - 1] == "\n":
+            end = _tagged_span(request, record, pos)
+            if end is not None:
+                return end
+        pos = request.find(marker, pos + len(marker))
+    return None
+
+
+def _request_group(content, turn, following):
+    request = content
+    if content.startswith("<USER_REQUEST>\n"):
+        request = content[len("<USER_REQUEST>\n"):].rsplit("\n</USER_REQUEST>", 1)[0]
+    if "payload_length" not in turn:
+        # A previous watcher submitted only one message at a time.
+        return [turn["message_id"]] if request.lstrip().startswith(_prompt_marker(turn["message_id"])) else []
+    # agy combines the native queue into one USER_INPUT. Terminal messages can
+    # occur before or between Telegram messages in that same record.
+    group = []
+    offset = 0
+    for record in (turn, *following):
+        end = _tagged_end(request, record, offset)
+        if end is None:
+            break
+        group.append(record["message_id"])
+        offset = end + 1
+    return group
+
+
+@dataclass
+class NativeResponse:
+    group: tuple = ()
+    answer: str = ""
+    closed: bool = False
+    terminal_status: str = ""
+    input_step: int | None = None
+    input_offset: tuple | None = None
+
+
+def _turn_in_file(path, position, turn, following):
+    result = NativeResponse()
     if not path.is_file():
-        return found, answer
+        return result
     try:
         with path.open("rb") as stream:
             inode, offset = position
@@ -81,28 +149,35 @@ def _turn_in_file(path, position, message_id):
                 if kind == "USER_INPUT":
                     if record.get("source") != "USER_EXPLICIT" or record.get("status") != "DONE":
                         continue
-                    if found:
+                    if result.group:
+                        result.closed = True
                         break
+                    step = record.get("step_index")
+                    if type(step) is int and step <= turn.get("after_input_step", -1):
+                        continue
                     if isinstance(content, str):
-                        request = content.removeprefix("<USER_REQUEST>\n").lstrip()
-                        found = request.startswith(marker)
-                    continue
-                if found and kind == "PLANNER_RESPONSE" and record.get("source") == "MODEL":
-                    if record.get("status") == "DONE" and not record.get("tool_calls") and isinstance(content, str):
-                        answer = content.strip()
+                        result.group = tuple(_request_group(content, turn, following))
+                    if result.group:
+                        result.input_offset = (path.name, actual_inode, stream.tell())
+                        result.input_step = step if type(step) is int else None
+                elif result.group and kind == "PLANNER_RESPONSE" and record.get("source") == "MODEL":
+                    status = record.get("status")
+                    result.terminal_status = status if status in ("CANCELED", "FAILED") else ""
+                    if status == "DONE" and not record.get("tool_calls") and isinstance(content, str):
+                        result.answer = content.strip()
                     else:
-                        answer = ""
+                        result.answer = ""
     except OSError:
-        return False, ""
-    return found, answer
+        return NativeResponse()
+    return result
 
 
-def _read_turn(conversation, turn):
+def _read_turn(conversation, turn, following):
     for path in transcript_paths(conversation):
-        found, answer = _turn_in_file(path, turn["positions"].get(path.name, [0, 0]), turn["message_id"])
-        if found:
-            return True, answer
-    return False, ""
+        result = _turn_in_file(path, turn["positions"].get(path.name, [0, 0]), turn, following)
+        if result.group:
+            return result
+    return NativeResponse()
 
 
 def _owns(data, pane, session, topic):
@@ -114,36 +189,55 @@ def _owns(data, pane, session, topic):
     )
 
 
-def _claim(pane, session, topic, conversation):
+def _claim(pane, session, topic, conversation, *, working):
     positions = {path.name: _path_position(path) for path in transcript_paths(conversation)}
     claimed = None
 
     def change(data):
         nonlocal claimed
         turns = data.setdefault(_TURN_MAP, {})
+        head = turns.get(pane)
         pending = data.get("pane_to_pending", {}).get(pane, [])
-        if not pending or pane in turns or not _owns(data, pane, session, topic):
+        if not pending or not _owns(data, pane, session, topic):
             return
+        if head and (not working or head["session"] != session
+                     or head["conversation"] and conversation and head["conversation"] != conversation):
+            return
+        following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
+        last = following[-1] if following else head
         startup = data["pane_to_startup"][pane]
         previous = startup.get("last_agy_answer", {})
         while pending:
-            item = pending.pop(0)
+            item = pending[0]
             message_id = item["message_id"]
-            payload = item["text"].removeprefix(_prompt_marker(message_id))
+            payload = literal_prompt(item["text"], message_id).removeprefix(_prompt_marker(message_id))
             digest = hashlib.sha256(payload.encode()).hexdigest()
-            startup["last_submitted_id"] = message_id
-            # Telegram assigns message IDs in chat order, even when getUpdates is delayed.
-            if (previous.get("topic") == topic and previous.get("conversation") == conversation
-                    and previous.get("input_hash") == digest and type(message_id) is int
-                    and previous["message_id"] < message_id < previous["first_reply_id"]):
+            pending.pop(0)
+            previous_id = startup.get("last_submitted_id")
+            startup["last_submitted_id"] = (max(message_id, previous_id)
+                if type(message_id) is int and type(previous_id) is int else message_id)
+            if last and last.get("input_hash") == digest and not last.get("first_reply_id"):
+                # Keep a potential retry with its turn. Different messages behind
+                # it can enter the native queue immediately.
+                last.setdefault("repeats", []).append(item)
+                continue
+            adjacent = last if last else previous
+            if ((last or previous.get("topic") == topic and previous.get("conversation") == conversation)
+                    and adjacent.get("input_hash") == digest and type(message_id) is int
+                    and type(adjacent.get("first_reply_id")) is int
+                    and adjacent["message_id"] < message_id < adjacent["first_reply_id"]):
                 continue
             claimed = item
-            startup.pop("last_agy_answer", None)
-            turns[pane] = {
+            record = {
                 "message_id": message_id, "input_hash": digest, "session": session,
                 "conversation": conversation, "started_at": time.time(),
-                "positions": positions, "chunks_sent": 0,
+                "positions": positions, "chunks_sent": 0, "queued_while_working": working,
+                "payload_length": len(payload),
             }
+            if head:
+                data.setdefault(_FOLLOWING_MAP, {}).setdefault(pane, []).append(record)
+            else:
+                turns[pane] = record
             break
         if not pending:
             data.get("pane_to_pending", {}).pop(pane, None)
@@ -152,7 +246,7 @@ def _claim(pane, session, topic, conversation):
     return claimed
 
 
-def _update(pane, session, topic, turn, *, completed=False, **updates):
+def _update(pane, session, topic, turn, *, completed=False, observation=None, **updates):
     def change(data):
         turns = data.get(_TURN_MAP, {})
         current = turns.get(pane)
@@ -161,17 +255,98 @@ def _update(pane, session, topic, turn, *, completed=False, **updates):
         if updates:
             current.update(updates)
             return
-        if (completed and current.get("input_hash") and type(current["message_id"]) is int
-                and type(current.get("first_reply_id")) is int):
-            data["pane_to_startup"][pane]["last_agy_answer"] = {
-                "topic": topic, "conversation": current["conversation"], "input_hash": current["input_hash"],
-                "message_id": current["message_id"], "first_reply_id": current["first_reply_id"],
+        following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
+        # One native answer can cover consecutive Telegram messages in the same
+        # USER_INPUT. Retire that exact prefix atomically with the reply receipt.
+        retired = [current]
+        group = observation.group if observation else ()
+        if group:
+            siblings = following[:len(group) - 1]
+            if [current["message_id"], *(item["message_id"] for item in siblings)] != list(group):
+                return
+            retired.extend(siblings)
+            del following[:len(siblings)]
+        first_reply = current.get("first_reply_id") if completed else None
+        retries = [
+            repeat for item in retired for repeat in item.get("repeats", [])
+            if (type(first_reply) is not int or type(repeat["message_id"]) is not int
+                or repeat["message_id"] >= first_reply)
+        ]
+        if retries:
+            pending = data.setdefault("pane_to_pending", {}).setdefault(pane, [])
+            pending[:0] = retries
+        startup = data["pane_to_startup"][pane]
+        last = retired[-1]
+        if last.get("input_hash") and type(last["message_id"]) is int and type(first_reply) is int:
+            startup["last_agy_answer"] = {
+                "topic": topic, "conversation": current["conversation"], "input_hash": last["input_hash"],
+                "message_id": last["message_id"], "first_reply_id": first_reply,
             }
-        turns.pop(pane, None)
+        else:
+            startup.pop("last_agy_answer", None)
+        if observation and observation.input_offset:
+            # Queued items can share a claim offset. Once a USER_INPUT has
+            # been answered it cannot serve again, even if its body quoted
+            # another queued Telegram message verbatim.
+            name, inode, offset = observation.input_offset
+            for record in following:
+                if record["conversation"] not in ("", current["conversation"]):
+                    continue
+                old_inode, old_offset = record["positions"].get(name, [0, 0])
+                if old_inode != inode or old_offset < offset:
+                    record["positions"][name] = [inode, offset]
+                if observation.input_step is not None:
+                    record["after_input_step"] = max(observation.input_step, record.get("after_input_step", -1))
+        if following:
+            turns[pane] = following.pop(0)
+            turns[pane]["started_at"] = time.time()
+        else:
+            turns.pop(pane, None)
+        if not following:
+            data.get(_FOLLOWING_MAP, {}).pop(pane, None)
 
     tg_sessions._with_lock(change)
     if updates:
         turn.update(updates)
+
+
+def _submit_next(pane, session, topic, conversation, working, can_submit, submit):
+    if not can_submit():
+        return
+    item = _claim(pane, session, topic, conversation, working=working)
+    if not item:
+        return
+    message_id = item["message_id"]
+    result = submit(literal_prompt(item["text"], message_id))
+    if result != "defer":
+        tg_sessions.save_reply_to(pane, message_id)
+    if result is True:
+        return
+
+    def finish(data):
+        if not _owns(data, pane, session, topic):
+            return
+        head = data.get(_TURN_MAP, {}).get(pane)
+        following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
+        last = following[-1] if following else head
+        if not last or last["message_id"] != message_id:
+            return
+        if result != "defer":
+            if result == "not_pasted":
+                last["submit_failed"] = True
+            else:
+                last["uncertain_submit"] = True  # Never replay an uncertain Enter.
+            return
+        # The submitter rechecked the live UI and guarantees it sent no keys.
+        if following:
+            following.pop()
+            if not following:
+                data[_FOLLOWING_MAP].pop(pane, None)
+        else:
+            data[_TURN_MAP].pop(pane, None)
+        data.setdefault("pane_to_pending", {}).setdefault(pane, []).insert(0, item)
+
+    tg_sessions._with_lock(finish)
 
 
 def _reply(send, pane, topic, message_id, chunk, parse_mode=None, fallback=None):
@@ -186,7 +361,7 @@ def _reply(send, pane, topic, message_id, chunk, parse_mode=None, fallback=None)
     return None
 
 
-def pump(pane, session, topic, status, *, submit, send):
+def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True):
     """Advance one turn, without ever replaying a claimed terminal submission."""
     data = tg_sessions._load()
     state = data.get("pane_to_startup", {}).get(pane, {})
@@ -197,17 +372,13 @@ def pump(pane, session, topic, status, *, submit, send):
     if not CONVERSATION_RE.fullmatch(conversation):
         conversation = ""
     idle = native_idle(status)
+    if (native_accepts_input(status) and data.get("pane_to_pending", {}).get(pane)
+            and (not turn or not idle)):
+        _submit_next(pane, session, topic, conversation, not idle, can_submit, submit)
+        if turn:
+            data = tg_sessions._load()
+            turn = data.get(_TURN_MAP, {}).get(pane)
     if not turn:
-        if idle and data.get("pane_to_pending", {}).get(pane):
-            claimed = _claim(pane, session, topic, conversation)
-            if claimed:
-                message_id = claimed["message_id"]
-                tg_sessions.save_reply_to(pane, message_id)
-                result = submit(literal_prompt(claimed["text"], message_id))
-                if result == "not_pasted":
-                    turn = tg_sessions._load().get(_TURN_MAP, {}).get(pane)
-                    if turn and turn["message_id"] == message_id:
-                        _update(pane, session, topic, turn, submit_failed=True)
         return
     if turn["session"] != session:
         return
@@ -226,14 +397,22 @@ def pump(pane, session, topic, status, *, submit, send):
         error = "⚠️ Не удалось вставить запрос в Antigravity. Проверь терминал и повтори сообщение."
     elif expected and conversation and expected != conversation:
         error = "⚠️ В терминале Antigravity открылась другая сессия. Проверь исходный запрос."
-    elif status.get("agent_state") == "error":
-        error = "⚠️ Antigravity сообщил об ошибке. Проверь запрос в терминале."
     if not expected and conversation:
         _update(pane, session, topic, turn, conversation=conversation)
         expected = conversation
-    seen, answer = _read_turn(expected, turn) if expected else (False, "")
-    if idle and answer and not error:
-        for index, (chunk, parse_mode, fallback) in enumerate(telegram_parts(answer)):
+    following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
+    result = _read_turn(expected, turn, following) if expected else NativeResponse()
+    settled = idle or result.closed
+    if not error and settled and result.terminal_status == "CANCELED":
+        error = "⚠️ Antigravity отменил этот запрос."
+    elif not error and settled and result.terminal_status == "FAILED":
+        error = "⚠️ Antigravity завершил этот запрос с ошибкой. Подробности в терминале."
+    elif not error and result.closed and not result.answer:
+        error = "⚠️ Antigravity перешёл к следующему запросу без отдельного ответа на это сообщение."
+    elif not error and status.get("agent_state") == "error" and not result.closed:
+        error = "⚠️ Antigravity сообщил об ошибке. Проверь запрос в терминале."
+    if settled and result.answer and not error:
+        for index, (chunk, parse_mode, fallback) in enumerate(telegram_parts(result.answer)):
             if index < turn["chunks_sent"]:
                 continue
             receipt = _reply(send, pane, topic, message_id, chunk, parse_mode, fallback)
@@ -243,9 +422,14 @@ def pump(pane, session, topic, status, *, submit, send):
             if index == 0:
                 progress["first_reply_id"] = receipt.get("result", {}).get("message_id")
             _update(pane, session, topic, turn, **progress)
-        _update(pane, session, topic, turn, completed=True)
+        _update(pane, session, topic, turn, completed=True, observation=result)
         return
-    if not error and (elapsed >= TURN_TIMEOUT or idle and not seen and elapsed >= INPUT_TIMEOUT):
+    if turn.get("queued_while_working") and not error:
+        if not result.group and not idle and not turn.get("uncertain_submit"):
+            return
+        _update(pane, session, topic, turn, queued_while_working=False, started_at=time.time())
+        elapsed = 0
+    if not error and (elapsed >= TURN_TIMEOUT or idle and not result.group and elapsed >= INPUT_TIMEOUT):
         error = "⚠️ Не удалось подтвердить ответ Antigravity. Проверь запрос в терминале."
     if error and _reply(send, pane, topic, message_id, error):
-        _update(pane, session, topic, turn)
+        _update(pane, session, topic, turn, observation=result)
