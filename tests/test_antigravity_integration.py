@@ -116,8 +116,8 @@ class AntigravityRoutingTests(unittest.TestCase):
                         stdout = "\n".join(live_panes)
                 elif command == "display-message":
                     session = live_panes.get(argv[argv.index("-t") + 1], "")
-                    if argv[-1] == "#{session_name} #{cursor_y}":
-                        stdout = f"{session} 0\n"
+                    if argv[-1] == "#{session_name} #{cursor_y} #{cursor_x}":
+                        stdout = f"{session} 1 2\n"
                     elif argv[-1] == "#{session_name}\t#{pane_dead}\t#{pane_current_path}\t#{pane_start_command}":
                         stdout = f"{session}\t0\t{project.resolve()}\t{shlex.quote(str(binary))} --settings\n"
                     else:
@@ -132,7 +132,11 @@ class AntigravityRoutingTests(unittest.TestCase):
                             "> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n"
                         )
                     else:
-                        stdout = "❯ Type / to see available commands\n"
+                        stdout = (
+                            "──────\n\x1b[94m>\x1b[39m \x1b[90m"
+                            "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
+                            "\x1b[39m\n──────\n"
+                        )
                 elif command == "load-buffer":
                     input_buffers[argv[argv.index("-b") + 1]] = kwargs["input"]
                 elif command == "paste-buffer":

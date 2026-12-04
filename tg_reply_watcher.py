@@ -1567,23 +1567,50 @@ def _agy_live_model_line(status):
     return f"Модель: {label or 'не удалось определить'}"
 
 
+_AGY_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_AGY_COMPOSER_BORDER = re.compile(r"[╭╰┌└]?[─━]{3,}[╮╯┐┘]?")
+_AGY_COMPOSER_HINTS = (
+    "Type / to see available commands",
+    "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "Plan mode: research & plan only (shift+tab to cycle)",
+    "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+)
+
+
 def _agy_empty_composer(pane_id, session):
     result = subprocess.run(
-        ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name} #{cursor_y}"],
+        ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name} #{cursor_y} #{cursor_x}"],
         capture_output=True, text=True, timeout=2,
     )
     fields = result.stdout.split()
-    if result.returncode or len(fields) != 2 or fields[0] != session or not fields[1].isdigit():
+    if (result.returncode or len(fields) != 3 or fields[0] != session
+            or not fields[1].isdigit() or not fields[2].isdigit()):
         return False
-    screen = _capture_pane(pane_id).splitlines()
-    row = int(fields[1])
-    if row >= len(screen):
+    row, column = map(int, fields[1:])
+    screen = _capture_pane(pane_id, styled=True).splitlines()
+    if not 0 < row < len(screen) - 1:
         return False
-    # A blank native composer can show its slash-command placeholder.
-    return bool(re.fullmatch(
-        r"\s*[│┃]?\s*(?:❯|›|»|>)\s*(?:Type / to see available commands)?\s*[│┃]?\s*",
-        screen[row],
-    ))
+    # In a multiline draft even a blank first line can have the cursor at Home.
+    if not all(_AGY_COMPOSER_BORDER.fullmatch(_AGY_ANSI.sub("", screen[i]).strip())
+               for i in (row - 1, row + 1)):
+        return False
+    line = _AGY_ANSI.sub("", screen[row])
+    marker = re.match(r" *[│┃]? *[❯›»>]", line)
+    if not marker or column != marker.end() + 1:
+        return False
+    hint = line[marker.end():].strip()
+    if line.lstrip().startswith(("│", "┃")):
+        hint = hint.removesuffix(line.lstrip()[0]).rstrip()
+    if not hint:
+        return True
+    # tmux renders native hints in bright black (SGR 90). Typed text can
+    # match the hint verbatim, including its cursor position after Home.
+    if "\x1b[90m" + hint not in screen[row]:
+        return False
+    if hint.endswith("...") and len(hint) > 3:
+        return any(full.startswith(hint[:-3]) for full in _AGY_COMPOSER_HINTS)
+    return hint in _AGY_COMPOSER_HINTS
 
 
 def _agy_restart_can_discard_startup(data, pane_id, startup, topic_id):
@@ -1656,8 +1683,10 @@ def _switch_agy_native_model(pane_id, startup, target, *, use_default):
         argv = build_launch_argv(spec)
         if retry_startup and (argv[7] != startup.get("launcher") or not _agy_pane_matches_startup(pane_id, startup)):
             return "⚠️ Не удалось подтвердить терминал и защищённый лаунчер Antigravity."
-        if not _agy_empty_composer(pane_id, startup["session"]) or tg_agy_status.native_status(pane_id) != status:
-            return "⏳ Закрой диалоги и освободи поле ввода Antigravity перед сменой модели."
+        if not _agy_empty_composer(pane_id, startup["session"]):
+            return "⏳ Мост не видит пустого поля ввода в agy. Проверь черновик или открытое меню в терминале."
+        if tg_agy_status.native_status(pane_id) != status:
+            return "⏳ Состояние Antigravity изменилось во время выбора модели. Повтори команду."
         if retry_startup:
             hold = _hold_agy_pane_for_retry(pane_id, startup)
             if hold is None:
@@ -1982,9 +2011,12 @@ CLAUDE_MODEL_SWITCH_TIMEOUT = 4.0
 CLAUDE_MODEL_SWITCH_GRACE = 1.5
 
 
-def _capture_pane(pane_id):
+def _capture_pane(pane_id, *, styled=False):
+    args = ["tmux", "capture-pane", "-t", pane_id, "-p"]
+    if styled:
+        args.append("-e")
     result = subprocess.run(
-        ["tmux", "capture-pane", "-t", pane_id, "-p"],
+        args,
         capture_output=True, text=True,
     )
     return result.stdout if result.returncode == 0 else ""
@@ -2949,7 +2981,6 @@ def probe_codex_stats(pane_id):
 
 _AGY_ACCOUNT_DENIAL = "Eligibility check failed: Your current account is not eligible for Antigravity"
 _AGY_REGION_DENIAL = _AGY_ACCOUNT_DENIAL + ", because it is not currently available in your location"
-_AGY_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def _agy_usage_denial(stdout, stderr):

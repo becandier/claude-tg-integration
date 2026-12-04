@@ -20,6 +20,38 @@ SESSION = "antigravity-123"
 SID = "43bacadb-3bb5-4ebe-a791-66f28f64aaf3"
 
 
+class NativeComposerTests(unittest.TestCase):
+    HINT = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"
+    BORDER = "\x1b[90m" + "─" * 80 + "\x1b[39m"
+    MARKER = "\x1b[94m>\x1b[39m "
+
+    def empty(self, line, *, column=2, above=None, below=None):
+        metadata = subprocess.CompletedProcess([], 0, f"{SESSION} 1 {column}\n")
+        screen = "\n".join([self.BORDER if above is None else above, self.MARKER + line,
+                            self.BORDER if below is None else below])
+        with patch.object(subprocess, "run", return_value=metadata), \
+                patch.object(watcher, "_capture_pane", return_value=screen) as capture:
+            empty = watcher._agy_empty_composer(PANE, SESSION)
+            capture.assert_called_once_with(PANE, styled=True)
+            return empty
+
+    def test_idle_field_and_native_hints(self):
+        self.assertTrue(self.empty(""))
+        for hint in (self.HINT, "Type / to see available commands",
+                     "Plan mode: research & plan only (shift+tab...",
+                     "Auto mode: edits & safe commands auto-appr..."):
+            with self.subTest(hint=hint):
+                self.assertTrue(self.empty("\x1b[90m" + hint + "\x1b[39m"))
+
+    def test_draft_at_home_and_modal_do_not_look_empty(self):
+        for text in ("unfinished", "│", self.HINT, "Type / to see available commands", "\x1b[90mUnknown text"):
+            with self.subTest(text=text):
+                self.assertFalse(self.empty(text))
+        self.assertFalse(self.empty("\x1b[90m" + self.HINT, column=5))
+        self.assertFalse(self.empty("", below="  second line of draft"))
+        self.assertFalse(self.empty("", above="Choose a model"))
+
+
 class NativeLaunchTests(unittest.TestCase):
     @patch.object(runtime.agy_models, "agy_binary", return_value="/mock/agy")
     def test_runs_interactive_cli_with_quoted_status_command(self, _binary):
