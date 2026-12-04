@@ -288,6 +288,7 @@ def cleanup_pane(pane_id):
         data.get("pane_to_session_id", {}).pop(pane_id, None)
         data.get("pane_to_codex_progress", {}).pop(pane_id, None)
         data.get("pane_to_agy_status", {}).pop(pane_id, None)
+        data.get("pane_to_agy_permission", {}).pop(pane_id, None)
         data.get("pane_to_agy_turn", {}).pop(pane_id, None)
         data.get("pane_to_startup", {}).pop(pane_id, None)
         data.get("pane_to_pending", {}).pop(pane_id, None)

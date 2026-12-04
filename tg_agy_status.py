@@ -92,6 +92,9 @@ def record_status(pane_id, session_name, payload):
         if not _registered(data, pane_id, session_name):
             return
         data.setdefault("pane_to_agy_status", {})[pane_id] = status
+        card = data.get("pane_to_agy_permission", {}).get(pane_id)
+        if card and not status["tool_confirmation_pending"]:
+            card["closed"] = True
         if conversation_id:
             sessions = data.setdefault("pane_to_session_id", {})
             if sessions.get(pane_id) != conversation_id:

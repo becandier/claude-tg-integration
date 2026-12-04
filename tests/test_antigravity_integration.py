@@ -118,6 +118,8 @@ class AntigravityRoutingTests(unittest.TestCase):
                     session = live_panes.get(argv[argv.index("-t") + 1], "")
                     if argv[-1] == "#{session_name} #{cursor_y} #{cursor_x}":
                         stdout = f"{session} 1 2\n"
+                    elif argv[-1] == "#{pane_in_mode}":
+                        stdout = "0\n"
                     elif argv[-1] == "#{session_name}\t#{pane_dead}\t#{pane_current_path}\t#{pane_start_command}":
                         stdout = f"{session}\t0\t{project.resolve()}\t{shlex.quote(str(binary))} --settings\n"
                     else:

@@ -341,7 +341,7 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
             "enabled": True,
             "stack_with_default": True,
         }}
-        agy_argv = [binary, "--settings", json.dumps(settings)]
+        agy_argv = [binary, "--settings", json.dumps(settings), "--dangerously-skip-permissions"]
         if spec.resume_session_id:
             agy_argv += ["--conversation", spec.resume_session_id]
         if spec.model:

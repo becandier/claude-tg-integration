@@ -71,13 +71,15 @@ class NativeLaunchTests(unittest.TestCase):
         self.assertEqual(shlex.split(config["command"]), [
             sys.executable, "/mock/path with 'quotes'/tg_agy_status.py", SESSION,
         ])
-        self.assertEqual(argv[10:], ["--conversation", SID, "--model", "gemini-pro", "--effort", "high"])
+        self.assertEqual(argv[10:], [
+            "--dangerously-skip-permissions", "--conversation", SID, "--model", "gemini-pro", "--effort", "high",
+        ])
 
     @patch.object(runtime.agy_models, "agy_binary", return_value="/mock/agy")
-    def test_leaves_settings_and_conversation_unpinned(self, _binary):
+    def test_new_interactive_session_auto_approves_with_default_model(self, _binary):
         spec = runtime.LaunchSpec(runtime.AgentKind.ANTIGRAVITY, SESSION, "/mock/project")
         self.assertEqual(runtime.build_launch_argv(spec)[7:9], ["/mock/agy", "--settings"])
-        self.assertEqual(len(runtime.build_launch_argv(spec)), 10)
+        self.assertEqual(runtime.build_launch_argv(spec)[10:], ["--dangerously-skip-permissions"])
 
 
 class NativeStatusTests(unittest.TestCase):

@@ -213,6 +213,12 @@ def pump(pane, session, topic, status, *, submit, send):
         return
 
     message_id = turn["message_id"]
+    if status.get("tool_confirmation_pending") is True:
+        if not turn.get("waiting_for_permission"):
+            _update(pane, session, topic, turn, waiting_for_permission=True)
+        return
+    if turn.get("waiting_for_permission"):
+        _update(pane, session, topic, turn, waiting_for_permission=False, started_at=time.time())
     elapsed = time.time() - turn["started_at"]
     expected = turn["conversation"]
     error = ""

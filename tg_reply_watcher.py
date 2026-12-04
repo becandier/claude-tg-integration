@@ -86,6 +86,7 @@ import tg_stats
 import tg_rich
 import agy_models
 import tg_agy_delivery
+import tg_agy_permission_bridge
 import tg_agy_status
 from tg_codex_submit_hook import PROMPT_MARKER, REACTION_READING, message_id_from_prompt
 from tg_topic_title import format_topic_name
@@ -185,7 +186,7 @@ def create_forum_topic(name):
     return None
 
 
-def tg_send(text, topic_id=None, reply_to=None, parse_mode=None, reply_markup=None):
+def tg_send(text, topic_id=None, reply_to=None, parse_mode=None, reply_markup=None, *, max_attempts=None):
     """Отправка сообщения с поддержкой Forum Topics."""
     params = {"chat_id": CHAT_ID, "text": text}
     if topic_id:
@@ -197,6 +198,8 @@ def tg_send(text, topic_id=None, reply_to=None, parse_mode=None, reply_markup=No
         params["parse_mode"] = parse_mode
     if reply_markup:
         params["reply_markup"] = reply_markup if isinstance(reply_markup, str) else json.dumps(reply_markup)
+    if max_attempts is not None:
+        return tg_api("sendMessage", params, max_attempts=max_attempts)
     return tg_api("sendMessage", params)
 
 
@@ -2260,6 +2263,16 @@ def _confirm_agy_workspace_once(pane_id, state, topic_id):
     return True
 
 
+def _agy_permission_screen(pane_id, startup):
+    if not agy_models.agy_pane_is_protected(startup.get("launcher")) or not _agy_pane_matches_startup(pane_id, startup):
+        return ""
+    surface = _capture_pane(pane_id, styled=True)
+    # Copy-mode can display a historical menu and consumes keys itself.
+    mode = subprocess.run(["tmux", "display-message", "-p", "-t", pane_id, "#{pane_in_mode}"],
+                          capture_output=True, text=True)
+    return surface if mode.returncode == 0 and mode.stdout.strip() == "0" else ""
+
+
 def _poll_native_agy(pane_id, state, topic_id):
     if not agy_models.agy_pane_is_protected(state.get("launcher")):
         return
@@ -2276,6 +2289,7 @@ def _poll_native_agy(pane_id, state, topic_id):
             tg_sessions.save_startup(pane_id, state)
         return
     status = tg_agy_status.native_status(pane_id) or {}
+    tg_agy_permission_bridge.poll(pane_id, topic_id, screen=_agy_permission_screen, send=tg_send, edit=tg_edit)
     if (_agy_status_allows_workspace_trust(status, status_session)
             and _confirm_agy_workspace_once(pane_id, state, topic_id)):
         return
@@ -3374,6 +3388,25 @@ def handle_callback(callback_query):
             return
 
     msg = callback_query.get("message", {})
+
+    if data.startswith("agyperm:"):
+        parts = re.fullmatch(r"agyperm:([yn]):([0-9a-f]{24})", data)
+        topic = get_msg_topic(msg)
+        chosen, notice = False, tg_agy_permission_bridge.STALE
+        if (parts and callback_query.get("from", {}).get("id") == USER_ID
+                and msg.get("chat", {}).get("id") == CHAT_ID and type(topic) is int
+                and type(msg.get("message_id")) is int):
+            pane = tg_sessions.get_pane_by_topic(topic)
+            if pane:
+                chosen, notice = tg_agy_permission_bridge.choose(
+                    pane, topic, msg["message_id"], parts[2], parts[1] == "y",
+                    screen=_agy_permission_screen, send_keys=tmux_send_keys,
+                    receipt=tg_agy_permission_bridge.owns_keyboard(msg, parts[2], BOT_TOKEN.partition(":")[0]),
+                )
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": notice, "show_alert": not chosen})
+        if chosen is not False:
+            tg_edit(msg["message_id"], "Gemini · " + notice, reply_markup={"inline_keyboard": []})
+        return
 
     if data.startswith("startup:"):
         parts = data.split(":")
