@@ -18,10 +18,10 @@ MESSAGE = 70
 PRIVATE = "not-for-telegram"
 
 
-def menu(selected, command):
+def menu(selected, command, session_prefix="run", persistent_prefix="run"):
     options = [
-        "Yes, run command", "Yes, and always allow in this conversation for commands that start with 'run'",
-        "Yes, and always allow for commands that start with 'run' (Persist to settings.json)", "No, cancel",
+        "Yes, run command", f"Yes, and always allow in this conversation for commands that start with '{session_prefix}'",
+        f"Yes, and always allow for commands that start with '{persistent_prefix}' (Persist to settings.json)", "No, cancel",
     ]
     rows = [f"Reason: The script runs outside the workspace in /private/{PRIVATE} and replaces or deletes pre-existing files.", "Requesting permission for:",
             "  " + command, "Run this command?"]
@@ -70,7 +70,7 @@ class PermissionBridgeTests(unittest.TestCase):
             if key == "Up":
                 self.selected -= 1
             if key == "Enter":
-                self.assertIn(self.selected, (1, 4))
+                self.assertIn(self.selected, (1, 2, 3, 4))
         return True
 
     def poll(self):
@@ -226,6 +226,111 @@ class PermissionBridgeTests(unittest.TestCase):
                 self.click(yes, **attrs)
                 self.click(no, message=MESSAGE + 1, **attrs)
                 self.assertEqual(self.keys, ["Enter"])
+
+    def current_card(self):
+        return tg_sessions._load()[bridge.MAP][PANE]
+
+    def legacy_card(self):
+        self.poll()
+        def mark_legacy(data):
+            data[bridge.MAP][PANE].pop("menu_version")
+        tg_sessions._with_lock(mark_legacy)
+        card = self.current_card()
+        return card, {"inline_keyboard": [bridge._keyboard(card["token"])["inline_keyboard"][0]]}
+
+    def test_permanent_options_choose_the_native_scope_shown_to_owner(self):
+        for decision, selection, label in (("c", 2, "этом разговоре"), ("p", 3, "на этом Mac")):
+            with self.subTest(decision=decision):
+                self.phase(False)
+                self.phase(True)
+                self.selected = 4
+                self.keys.clear()
+                self.poll()
+                card = self.current_card()
+                button = f"agyperm:{decision}:{card['token']}"
+                attrs = {"reply_markup": self.send.call_args.kwargs["reply_markup"], "from": {"is_bot": True, "id": 999}}
+                self.assertEqual(len([b for row in attrs["reply_markup"]["inline_keyboard"] for b in row]), 4)
+                self.click(button)
+                self.click(button, user=0, **attrs)
+                self.click(button, chat=0, **attrs)
+                self.click(button, topic=0, **attrs)
+                self.click(button, message=MESSAGE + 1, **attrs)
+                self.assertEqual(self.keys, [])
+                self.click(button, **attrs)
+                self.assertEqual(self.selected, selection)
+                self.assertEqual(self.keys, ["Up"] * (4 - selection) + ["Enter"])
+                self.assertIn(label, self.edit.call_args.args[1])
+                self.click(button, **attrs)
+                self.assertEqual(self.keys.count("Enter"), 1)
+
+    def test_native_rule_prefix_is_visible_without_revealing_command_arguments(self):
+        script = str(Path.home() / "projects/sample/scripts/build-libxray-android.sh")
+        clipped = script[:script.index("android")] + "..."
+        self.command = f"TOKEN={PRIVATE} {script} --password {PRIVATE}"
+        self.screen.side_effect = lambda *a: menu(self.selected, self.command, script, clipped)
+        self.poll()
+        text = self.send.call_args.args[0]
+        self.assertIn(script, text)
+        self.assertIn(clipped, text)
+        self.assertIn("сократил", text)
+        self.assertNotIn(PRIVATE, repr(self.send.call_args))
+        self.screen.side_effect = lambda *a: menu(self.selected, self.command, script + f" --password {PRIVATE}", "git")
+        self.poll()
+        self.assertNotIn(PRIVATE, repr(self.send.call_args))
+        self.assertIn("Префикс для сохранения", self.send.call_args.args[0])
+        self.assertIn("git", self.send.call_args.args[0])
+
+    def test_rule_paths_outside_project_roots_do_not_disclose_directory_names(self):
+        for script in (f"/tmp/{PRIVATE}/run.sh", f"./{PRIVATE}/run.sh", f"{PRIVATE}/subdir/git",
+                       str(Path.home() / "projects" / ".." / PRIVATE / "run.sh"),
+                       str(Path.home() / "projects" / ".credentials" / PRIVATE / "run.sh")):
+            with self.subTest(script=script):
+                self.command = script
+                self.screen.side_effect = lambda *a: menu(self.selected, self.command, script, script)
+                self.poll()
+                text = self.send.call_args.args[0]
+                self.assertIn("полный префикс виден в терминале", text)
+                self.assertIn(Path(script).name, text)
+                self.assertNotIn(PRIVATE, repr(self.send.call_args))
+
+    def test_deployed_two_button_card_is_updated_in_place_once_even_after_lost_edit_receipt(self):
+        card, old_keys = self.legacy_card()
+        self.edit.side_effect = [{"ok": False}, {"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}]
+        with patch.object(bridge.time, "time", return_value=100):
+            self.poll()
+            self.poll()
+        self.edit.assert_called_once()
+        with patch.object(bridge.time, "time", return_value=131):
+            self.poll()
+            self.poll()
+        self.assertEqual(self.edit.call_count, 2)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.edit.call_args.args[0], MESSAGE)
+        self.assertEqual(self.current_card()["menu_version"], bridge.MENU_VERSION)
+        self.assertEqual(self.current_card()["token"], card["token"])
+        self.assertEqual(self.current_card()["message"], MESSAGE)
+        rows = self.edit.call_args.kwargs["reply_markup"]["inline_keyboard"]
+        self.assertEqual(rows[0], old_keys["inline_keyboard"][0])
+        attrs = {"reply_markup": old_keys, "from": {"is_bot": True, "id": 999}}
+        self.click(rows[2][0]["callback_data"], **attrs)
+        self.assertEqual(self.keys, [])
+        self.edit.side_effect = None
+        self.click(rows[0][0]["callback_data"], **attrs)
+        self.assertEqual(self.keys, ["Up", "Enter"])
+
+    def test_lost_receipt_can_accept_permanent_choice_only_on_authentic_new_keyboard(self):
+        self.send.return_value = {"ok": False}
+        self.poll()
+        token = self.current_card()["token"]
+        button = f"agyperm:p:{token}"
+        attrs = {"reply_markup": self.send.call_args.kwargs["reply_markup"], "from": {"is_bot": True, "id": 999}}
+        self.click(button, **{**attrs, "reply_markup": {"inline_keyboard": [attrs["reply_markup"]["inline_keyboard"][0]]}})
+        self.click(button, **{**attrs, "from": {"is_bot": True, "id": 998}})
+        self.click(button, **attrs, forward_origin={"type": "user"})
+        self.assertEqual(self.keys, [])
+        self.click(button, **attrs)
+        self.click(button, **attrs)
+        self.assertEqual(self.keys, ["Down", "Enter"])
 
     def test_tmux_copy_mode_never_exposes_historical_surface(self):
         with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \

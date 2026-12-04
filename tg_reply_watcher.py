@@ -3390,7 +3390,7 @@ def handle_callback(callback_query):
     msg = callback_query.get("message", {})
 
     if data.startswith("agyperm:"):
-        parts = re.fullmatch(r"agyperm:([yn]):([0-9a-f]{24})", data)
+        parts = re.fullmatch(r"agyperm:([yncp]):([0-9a-f]{24})", data)
         topic = get_msg_topic(msg)
         chosen, notice = False, tg_agy_permission_bridge.STALE
         if (parts and callback_query.get("from", {}).get("id") == USER_ID
@@ -3399,9 +3399,9 @@ def handle_callback(callback_query):
             pane = tg_sessions.get_pane_by_topic(topic)
             if pane:
                 chosen, notice = tg_agy_permission_bridge.choose(
-                    pane, topic, msg["message_id"], parts[2], parts[1] == "y",
+                    pane, topic, msg["message_id"], parts[2], parts[1],
                     screen=_agy_permission_screen, send_keys=tmux_send_keys,
-                    receipt=tg_agy_permission_bridge.owns_keyboard(msg, parts[2], BOT_TOKEN.partition(":")[0]),
+                    receipt=tg_agy_permission_bridge.owns_keyboard(msg, parts[2], BOT_TOKEN.partition(":")[0], parts[1]),
                 )
         tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": notice, "show_alert": not chosen})
         if chosen is not False:
