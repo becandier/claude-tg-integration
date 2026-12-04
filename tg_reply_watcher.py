@@ -291,6 +291,57 @@ def safe_media_name(name, fallback):
     return name or fallback
 
 
+def rich_message_text(rich):
+    """Сводит rich_message (форматированное сообщение Telegram) к простому тексту.
+
+    Блоки идут сверху вниз; списки получают свои метки («1.», «•»), вложенные
+    блоки — отступ. Неизвестные типы блоков не теряются: из них собираются
+    все строковые поля text.
+    """
+    lines = []
+
+    def text_of(value):
+        if isinstance(value, str):
+            return value
+        if isinstance(value, list):
+            return "".join(text_of(v) for v in value)
+        if isinstance(value, dict):
+            if "text" in value:
+                return text_of(value["text"])
+            return "".join(text_of(v) for v in value.get("items", value.get("blocks", [])))
+        return ""
+
+    def walk(blocks, indent=""):
+        for block in blocks or []:
+            if not isinstance(block, dict):
+                continue
+            if "items" in block and isinstance(block["items"], list):
+                for item in block["items"]:
+                    if not isinstance(item, dict):
+                        continue
+                    label = str(item.get("label") or "•")
+                    sub = []
+                    before = len(lines)
+                    walk(item.get("blocks"), indent + "   ")
+                    sub = [l.strip() for l in lines[before:]]
+                    del lines[before:]
+                    first = sub[0] if sub else text_of(item.get("text", ""))
+                    lines.append(f"{indent}{label} {first}".rstrip())
+                    lines.extend(f"{indent}   {l}" for l in sub[1:] if l)
+            elif isinstance(block.get("blocks"), list):
+                walk(block["blocks"], indent)
+            else:
+                text = text_of(block.get("text", ""))
+                if text:
+                    lines.append(f"{indent}{text}")
+
+    if isinstance(rich, dict):
+        walk(rich.get("blocks"))
+    elif isinstance(rich, list):
+        walk(rich)
+    return "\n".join(lines).strip()
+
+
 def extract_media(msg, msg_id):
     """Ищет любое поддерживаемое медиа в сообщении.
 
@@ -2837,6 +2888,9 @@ def main():
                 continue
 
             msg = update.get("message", {})
+            if not msg:
+                logger.info(f"[Skip] update without message: keys={sorted(update)}")
+                continue
             if msg.get("chat", {}).get("id") != CHAT_ID:
                 continue
             if msg.get("from", {}).get("id") != USER_ID:
@@ -2895,6 +2949,8 @@ def main():
 
             # Текст, голосовое или медиа (фото/видео/GIF/кружок/аудио/документ)
             text = msg.get("text", "").strip()
+            if not text and msg.get("rich_message") is not None:
+                text = rich_message_text(msg["rich_message"])
             voice = msg.get("voice")
             user_msg_id = msg.get("message_id")
             media_file_id, media_name, media_size, media_label = extract_media(msg, user_msg_id)
@@ -2913,6 +2969,7 @@ def main():
                 text = msg.get("caption", "").strip()
 
             if not text and not media_file_id:
+                logger.info(f"[Skip] no text/media: topic={msg.get('message_thread_id')} keys={sorted(msg)}")
                 continue
 
             # Маршрутизация: топик → pane (приоритет), fallback на reply
