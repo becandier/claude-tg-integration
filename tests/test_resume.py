@@ -341,6 +341,24 @@ class NativeReplyResumeTests(TempStateMixin, unittest.TestCase):
         watcher.check_starting_sessions()
         self.assertEqual(self.send.call_count, 2)
 
+    def test_dead_panel_without_resume_snapshot_keeps_frozen_answer_until_telegram_ack(self):
+        self.first_answer()
+        self.append("PLANNER_RESPONSE", "Last result", 2)
+        self.send.return_value = {"ok": False}
+        watcher.check_starting_sessions()
+        self.assertIsNone(tg_resume.get(100))
+        with patch.object(watcher, "live_tmux_panes", return_value={}), \
+                patch.object(watcher, "_last_pane_check", 0), patch.object(watcher, "cleanup_media"):
+            watcher.check_dead_panes()
+            self.assertEqual(watcher.tg_sessions.get_topic("%1"), 100)
+            self.send.return_value = {"ok": True, "result": {"message_id": 89}}
+            self.send.reset_mock()
+            watcher.check_starting_sessions()
+            self.send.assert_called_once_with("Last result", topic_id=100, reply_to=11, parse_mode="HTML")
+            watcher._last_pane_check = 0
+            watcher.check_dead_panes()
+            self.assertFalse(watcher.tg_sessions.get_topic("%1"))
+
     def test_registered_dead_pane_is_also_delivery_only(self):
         self.first_answer()
         self.append("PLANNER_RESPONSE", "After exit", 2)

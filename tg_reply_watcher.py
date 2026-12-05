@@ -3429,6 +3429,13 @@ def check_dead_panes():
             # в топике поднимет сессию с той же историей.
             record = tg_resume.get(topic_id)
             restorable = tg_resume.resume_decision(record) == tg_resume.RESTORE
+            if data.get("pane_to_agent", {}).get(pane_id) == AgentKind.ANTIGRAVITY.value:
+                turn = data.get("pane_to_agy_turn", {}).get(pane_id, {})
+                watches = data.get("pane_to_agy_continuations", {}).get(pane_id, [])
+                if turn.get("pending_reply") or any(watch.get("pending_reply") for watch in watches):
+                    # Retain this route until Telegram acknowledges the remaining
+                    # chunks, even when the CLI can no longer be restored.
+                    continue
             if restorable and record.get("agent") == AgentKind.ANTIGRAVITY.value:
                 # The next message will restore the worker and move any queued prompts.
                 continue
