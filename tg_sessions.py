@@ -291,6 +291,7 @@ def cleanup_pane(pane_id):
         data.get("pane_to_agy_permission", {}).pop(pane_id, None)
         data.get("pane_to_agy_turn", {}).pop(pane_id, None)
         data.get("pane_to_agy_following", {}).pop(pane_id, None)
+        data.get("pane_to_agy_continuations", {}).pop(pane_id, None)
         data.get("pane_to_startup", {}).pop(pane_id, None)
         data.get("pane_to_pending", {}).pop(pane_id, None)
         data.get("pane_to_title", {}).pop(pane_id, None)

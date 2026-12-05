@@ -15,6 +15,13 @@ class SessionAgentPersistenceTests(unittest.TestCase):
         tg_sessions.SESSIONS_FILE = self.original_sessions_file
         self.temp_dir.cleanup()
 
+    def test_cleanup_removes_only_the_closed_panes_continuations(self):
+        tg_sessions._with_lock(lambda d: d.update(pane_to_agy_continuations={
+            "%1": [{"message_id": 10}], "%2": [{"message_id": 20}],
+        }))
+        tg_sessions.cleanup_pane("%1")
+        self.assertEqual(tg_sessions._load()["pane_to_agy_continuations"], {"%2": [{"message_id": 20}]})
+
     def test_legacy_session_defaults_to_claude(self):
         tg_sessions._save({"pane_to_topic": {"%1": 42}})
 

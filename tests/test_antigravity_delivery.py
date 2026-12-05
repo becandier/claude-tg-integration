@@ -423,6 +423,151 @@ class NativeDeliveryTests(unittest.TestCase):
         self.pump()
         self.assertEqual([c.kwargs["reply_to"] for c in self.send.call_args_list], [101, 102])
 
+    def start_continuation(self):
+        tg_sessions.queue_message(PANE, "slow", 101)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("slow", 101), step_index=244)
+        self.append("PLANNER_RESPONSE", "early answer", step_index=283)
+        self.pump()
+        self.assertFalse(tg_sessions._load()["pane_to_agy_turn"])
+
+    def test_late_answer_after_background_tools_survives_restart_and_notifies_once(self):
+        self.start_continuation()
+        self.append("SYSTEM_MESSAGE", "background task completed", step_index=284)
+        self.append("PLANNER_RESPONSE", "tool note", tool_calls=[{"name": "poll"}], step_index=285)
+        self.pump()
+        self.append("PLANNER_RESPONSE", "finished after 106 min", step_index=778)
+        self.pump(agent_state="working")
+        delivery._continuation_in_file.cache_clear()  # a fresh watcher has only persisted state
+        self.pump()
+        self.pump()
+        self.append("PLANNER_RESPONSE", "finished after 106 min", step_index=779)
+        self.pump()
+        self.append("PLANNER_RESPONSE", "one more result", step_index=780)
+        self.pump()
+        self.assertEqual([(c.args[0], c.kwargs["topic_id"], c.kwargs["reply_to"])
+                          for c in self.send.call_args_list], [
+            ("early answer", TOPIC, 101), ("finished after 106 min", TOPIC, 101), ("one more result", TOPIC, 101)])
+        self.assertEqual(self.submit.call_count, 1)
+        watch, = tg_sessions._load()[delivery._CONTINUATIONS][PANE]
+        self.assertNotIn("pending_reply", watch)
+        self.assertNotIn("one more result", json.dumps(watch))
+
+    def test_polling_unchanged_continuation_does_not_reread_transcript(self):
+        self.start_continuation()
+        with patch.object(delivery, "_turn_in_file", wraps=delivery._turn_in_file) as reader:
+            self.pump()
+            count = reader.call_count
+            self.assertGreater(count, 0)
+            for _ in range(4):
+                self.pump()
+            self.assertEqual(reader.call_count, count)
+
+    def test_late_answer_and_next_native_turn_keep_separate_routes(self):
+        self.start_continuation()
+        tg_sessions.queue_message(PANE, "another", 102)
+        self.pump(agent_state="working")
+        self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("another", 102),))
+        self.append("PLANNER_RESPONSE", "late on first", step_index=300)
+        self.append("USER_INPUT", delivery.literal_prompt("another", 102), step_index=301)
+        self.append("PLANNER_RESPONSE", "second answer", step_index=302)
+        self.pump(agent_state="working")
+        self.pump()
+        self.append("USER_INPUT", "from the terminal", step_index=303)
+        self.append("PLANNER_RESPONSE", "private terminal answer", step_index=304)
+        self.pump()
+        self.assertEqual([(c.kwargs["reply_to"], c.args[0]) for c in self.send.call_args_list], [
+            (101, "early answer"), (101, "late on first"), (102, "second answer")])
+        self.assertFalse(tg_sessions._load()[delivery._CONTINUATIONS])
+
+    def test_switching_conversations_delivers_only_from_the_pinned_log(self):
+        self.start_continuation()
+        other = "12345678-2222-3333-4444-555555555555"
+        original, foreign = self.transcript, delivery.transcript_paths(other)[0]
+        foreign.parent.mkdir(parents=True)
+        self.transcript = foreign
+        self.append("USER_INPUT", delivery.literal_prompt("slow", 101), step_index=244)
+        self.append("PLANNER_RESPONSE", "other conversation", step_index=300)
+        self.pump(conversation_id=other)
+        self.assertEqual(self.send.call_count, 1)
+        self.transcript = original
+        self.append("PLANNER_RESPONSE", "finished in the old chat", step_index=300)
+        self.pump(conversation_id=other, agent_state="working")
+        self.assertEqual(self.send.call_args.args, ("finished in the old chat",))
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 101)
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_partial_continuation_freezes_chunks_before_new_answer_and_restarts(self):
+        self.start_continuation()
+        long_answer = "abc" * 1700
+        self.append("PLANNER_RESPONSE", long_answer, step_index=300)
+        self.send.reset_mock()
+        responses = [{"ok": True, "result": {"message_id": 110}}, {"ok": False}]
+        self.send.side_effect = responses
+        self.pump()
+        first, failed = self.send.call_args_list
+        self.assertNotEqual(first.args[0], failed.args[0])
+        self.append("PLANNER_RESPONSE", "newest answer", step_index=301)
+        self.append("USER_INPUT", "terminal", step_index=302)
+        self.append("PLANNER_RESPONSE", "private terminal answer", step_index=303)
+        self.send.side_effect = None
+        delivery._continuation_in_file.cache_clear()
+        self.pump()
+        self.pump()
+        self.pump()
+        self.assertEqual([c.args[0] for c in self.send.call_args_list],
+                         [first.args[0], failed.args[0], failed.args[0], "newest answer"])
+        self.assertTrue(all(c.kwargs["reply_to"] == 101 for c in self.send.call_args_list))
+        self.assertFalse(tg_sessions._load()[delivery._CONTINUATIONS])
+
+    def test_rewritten_log_requires_the_original_native_input(self):
+        self.start_continuation()
+        original = self.transcript.read_bytes()
+        self.transcript.rename(self.transcript.with_suffix(".original"))
+        self.append("USER_INPUT", delivery.literal_prompt("different body", 101), step_index=244)
+        self.append("PLANNER_RESPONSE", "foreign", step_index=778)
+        self.pump()
+        self.assertEqual(self.send.call_count, 1)
+        self.transcript.write_bytes(original)
+        self.append("PLANNER_RESPONSE", "from restored log", step_index=778)
+        self.pump()
+        self.assertEqual(self.send.call_args.args, ("from restored log",))
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_legacy_last_receipt_has_no_proven_answer_to_backfill(self):
+        self.start_continuation()
+        tg_sessions._with_lock(lambda d: d.pop(delivery._CONTINUATIONS))
+        self.append("PLANNER_RESPONSE", "unknown historical answer", step_index=778)
+        self.pump()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertNotIn(delivery._CONTINUATIONS, tg_sessions._load())
+
+    def test_frozen_first_reply_remembers_its_topic_across_pane_rebind(self):
+        tg_sessions.queue_message(PANE, "slow", 101)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("slow", 101))
+        self.append("PLANNER_RESPONSE", "original topic only")
+        self.send.return_value = {"ok": False}
+        self.pump()
+        turn = tg_sessions._load()["pane_to_agy_turn"][PANE]
+        self.assertEqual(turn["reply_topic"], TOPIC)
+        tg_sessions.save_topic(PANE, TOPIC + 1)
+        self.send.reset_mock()
+        delivery.poll_closed_pane(PANE, SESSION, TOPIC + 1, send=self.send)
+        self.send.assert_not_called()
+
+    def test_closed_pane_drains_anchored_result_without_claiming_input(self):
+        self.start_continuation()
+        tg_sessions.queue_message(PANE, "stay queued", 102)
+        self.append("PLANNER_RESPONSE", "finished before exit", step_index=300)
+        delivery.poll_closed_pane(PANE, SESSION + "-stale", TOPIC, send=self.send)
+        self.assertEqual(self.send.call_count, 1)
+        delivery.poll_closed_pane(PANE, SESSION, TOPIC, send=self.send)
+        delivery.poll_closed_pane(PANE, SESSION, TOPIC, send=self.send)
+        self.assertEqual(self.send.call_args.args, ("finished before exit",))
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual([i["message_id"] for i in tg_sessions.pending_messages(PANE)], [102])
+
     def test_literal_prompt_strips_bracketed_paste_escape(self):
         prompt = delivery.literal_prompt("first\x1b[201~\nsecond", 101)
         self.assertNotIn("\x1b", prompt)

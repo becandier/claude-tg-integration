@@ -1025,6 +1025,67 @@ def _topic_pane_is_live(pane_id):
     return result.returncode == 0 and result.stdout.strip() == expected
 
 
+def _restore_agy_replies(data, topic_id, new_pane, sources):
+    """Move bound replies only when the restored CLI resumes their exact conversation."""
+    startups = data.get("pane_to_startup", {})
+    agents = data.get("pane_to_agent", {})
+    topics = data.get("pane_to_topic", {})
+    target = startups.get(new_pane, {})
+    session = target.get("session")
+    conversation = target.get("resume_id") or ""
+    if (agents.get(new_pane) != AgentKind.ANTIGRAVITY.value or topics.get(new_pane) != topic_id
+            or not target.get("native") or not session or not tg_agy_delivery.CONVERSATION_RE.fullmatch(conversation)):
+        return
+
+    watches = data.get("pane_to_agy_continuations", {})
+    turns = data.get("pane_to_agy_turn", {})
+    following = data.get("pane_to_agy_following", {})
+    restored = []
+    # tmux can reuse the same numeric pane ID after a reboot. In that case
+    # the new startup already occupies the key, but the bound replies remain.
+    for source in (new_pane, *sources):
+        if agents.get(source) != AgentKind.ANTIGRAVITY.value or topics.get(source) != topic_id:
+            continue
+        previous = startups.get(source, {}).get("session")
+        for watch in watches.pop(source, []):
+            if (watch.get("topic") == topic_id and watch.get("conversation") == conversation
+                    and (source == new_pane or watch.get("session") == previous)):
+                restored.append(dict(watch, session=session))
+        turn = turns.get(source)
+        if not turn or source == new_pane and turn.get("session") == session:
+            continue
+        claims = following.get(source, [])
+        if source == new_pane:
+            # Its old registration has already been overwritten. Only a
+            # topic recorded when the answer was frozen can prove ownership.
+            turns.pop(source)
+            following.pop(source, None)
+            if turn.get("reply_topic") != topic_id:
+                continue
+        elif turn.get("session") != previous or new_pane in turns:
+            continue
+        if not turn.get("pending_reply") or turn.get("conversation") != conversation:
+            continue
+        if turn.get("reply_topic", topic_id) != topic_id:
+            continue
+        group = turn["pending_reply"].get("group") or [turn["message_id"]]
+        siblings = claims[:len(group) - 1]
+        if [turn["message_id"], *(item["message_id"] for item in siblings)] != group:
+            continue
+        if any(item.get("session") != turn["session"] or item.get("conversation") not in ("", conversation)
+               for item in siblings):
+            continue
+        turns.pop(source, None)
+        turns[new_pane] = dict(turn, session=session)
+        following.pop(source, None)
+        claims = [dict(item, session=session) for item in claims
+                  if item.get("session") == turn["session"] and item.get("conversation") in ("", conversation)]
+        if claims:
+            following[new_pane] = claims
+    if restored:
+        watches[new_pane] = restored
+
+
 def _move_stale_pane_queues(topic_id, new_pane):
     """Переносит очередь при восстановлении, затем удаляет старые привязки."""
     data = tg_sessions._load()
@@ -1032,10 +1093,12 @@ def _move_stale_pane_queues(topic_id, new_pane):
         pane_id for pane_id, tid in data.get("pane_to_topic", {}).items()
         if tid == int(topic_id) and pane_id != new_pane and not _topic_pane_is_live(pane_id)
     ]
-    if not stale_panes:
+    if not stale_panes and not (data.get("pane_to_agy_continuations", {}).get(new_pane)
+                                or data.get("pane_to_agy_turn", {}).get(new_pane)):
         return
 
     def _transfer(data):
+        _restore_agy_replies(data, int(topic_id), new_pane, stale_panes)
         pending = data.setdefault("pane_to_pending", {})
         items = pending.get(new_pane, [])
         for pane_id in stale_panes:
@@ -2508,15 +2571,27 @@ def check_starting_sessions():
     data = tg_sessions._load()
     starting = data.get("pane_to_startup", {})
     pending = data.get("pane_to_pending", {})
+    background_work = False
     for pane_id in set(starting) | set(pending):
-        if not pane_exists(pane_id):
-            continue
         state = starting.get(pane_id)
-        agent = AgentKind(tg_sessions.get_agent(pane_id))
-        topic_id = tg_sessions.get_topic(pane_id)
+        topic_id = data.get("pane_to_topic", {}).get(pane_id)
+        agent = AgentKind(data.get("pane_to_agent", {}).get(pane_id, AgentKind.CLAUDE.value))
+        exists = pane_exists(pane_id)
         if agent is AgentKind.ANTIGRAVITY:
-            if state and state.get("native") and topic_id and _topic_pane_is_live(pane_id):
+            if not (state and state.get("native") and topic_id):
+                continue
+            bound_reply = (data.get("pane_to_agy_continuations", {}).get(pane_id)
+                           or data.get("pane_to_agy_turn", {}).get(pane_id, {}).get("pending_reply"))
+            if exists and not _topic_pane_is_live(pane_id):
+                continue
+            if bound_reply and (not exists or _tmux_pane_is_dead(pane_id)):
+                tg_agy_delivery.poll_closed_pane(pane_id, state["session"], topic_id, send=tg_send)
+            elif exists:
                 _poll_native_agy(pane_id, state, topic_id)
+                if bound_reply and data.get("pane_to_agy_status", {}).get(pane_id, {}).get("agent_state") in ("working", "tool_use"):
+                    background_work = True
+            continue
+        if not exists:
             continue
         output = _capture_pane(pane_id)
         if state and state.get("updating"):
@@ -2634,6 +2709,7 @@ def check_starting_sessions():
             )
             if response.get("ok"):
                 _startup_notices[pane_id] = "waiting"
+    return background_work
 
 
 def _input_line(pane_id):
@@ -3949,8 +4025,9 @@ def main():
     backoff = 5
 
     while True:
+        background_work = False
         try:
-            check_starting_sessions()
+            background_work = check_starting_sessions()
             sync_topic_titles()
             poll_codex_progress()
         except Exception:
@@ -3966,6 +4043,7 @@ def main():
                    or session_data.get("pane_to_startup", {}).get(pane_id, {}).get("native")
                    for pane_id in session_data.get("pane_to_pending", {}))
             or session_data.get("pane_to_agy_turn")
+            or background_work
             or any(s.get("active") for s in session_data.get("pane_to_codex_progress", {}).values())
             or AgentKind.CODEX.value in agents.values()
         )

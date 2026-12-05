@@ -135,6 +135,39 @@ class NativeBusyInputTests(unittest.TestCase):
         self.assertFalse(tg_sessions._load().get("pane_to_pending", {}).get(PANE))
         self.send.assert_not_called()
 
+    def test_regular_poll_delivers_background_result_after_an_idle_reply(self):
+        self.mock(watcher, "pane_exists", return_value=True)
+        self.mock(watcher, "_topic_pane_is_live", return_value=True)
+        self.send.side_effect = [{"ok": True, "result": {"message_id": mid}} for mid in (11, 12)]
+        delivery = watcher.tg_agy_delivery
+        watcher.queue_if_blocked(PANE, "build", 1, 100)
+        log, _ = delivery.transcript_paths(SID)
+        log.parent.mkdir(parents=True)
+
+        def append(step, kind, source, text, **fields):
+            record = dict(step_index=step, type=kind, source=source, status="DONE", content=text, **fields)
+            with log.open("a") as stream:
+                stream.write(json.dumps(record) + "\n")
+
+        append(1, "USER_INPUT", "USER_EXPLICIT", delivery.literal_prompt("build", 1))
+        append(2, "PLANNER_RESPONSE", "MODEL", "Build is queued")
+        self.report(0, agent_state="idle")
+        watcher.check_starting_sessions()
+        self.assertFalse(tg_sessions._load().get("pane_to_agy_turn", {}).get(PANE))
+        append(3, "SYSTEM_MESSAGE", "SYSTEM", "Background job resumed")
+        append(4, "PLANNER_RESPONSE", "MODEL", None, tool_calls=[{"name": "check"}])
+        self.report(0)
+        watcher.check_starting_sessions()
+        append(5, "PLANNER_RESPONSE", "MODEL", "Build finished")
+        self.report(0, agent_state="idle")
+        watcher.check_starting_sessions()
+        watcher.check_starting_sessions()
+        self.assertEqual(self.send.call_args_list, [
+            call("Build is queued", topic_id=100, reply_to=1, parse_mode="HTML"),
+            call("Build finished", topic_id=100, reply_to=1, parse_mode="HTML"),
+        ])
+        self.enter.assert_called_once_with(PANE, "Enter")
+
     def test_preserves_existing_manual_draft_until_field_clears(self):
         self.composer.return_value = "draft"
         watcher.queue_if_blocked(PANE, "next", 2, 100)

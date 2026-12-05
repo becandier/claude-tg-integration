@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -19,6 +20,7 @@ CONVERSATION_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.
 INPUT_NOTICE_DELAY = 90
 _TURN_MAP = "pane_to_agy_turn"
 _FOLLOWING_MAP = "pane_to_agy_following"
+_CONTINUATIONS = "pane_to_agy_continuations"
 
 
 def native_idle(status):
@@ -122,9 +124,12 @@ class NativeResponse:
     terminal_status: str = ""
     input_step: int | None = None
     input_offset: tuple | None = None
+    input_start: int | None = None
+    input_hash: str = ""
+    answer_step: int | None = None
 
 
-def _turn_in_file(path, position, turn, following):
+def _turn_in_file(path, position, turn, following, *, anchor=None):
     result = NativeResponse()
     if not path.is_file():
         return result
@@ -146,20 +151,36 @@ def _turn_in_file(path, position, turn, following):
                 kind = record.get("type")
                 content = record.get("content")
                 if kind == "USER_INPUT":
+                    if result.group and anchor is not None:
+                        # Any later USER_INPUT ends this already answered turn.
+                        result.closed = True
+                        break
                     if record.get("source") != "USER_EXPLICIT" or record.get("status") != "DONE":
                         continue
                     if result.group:
                         result.closed = True
                         break
                     step = record.get("step_index")
-                    if type(step) is int and step <= turn.get("after_input_step", -1):
+                    if not isinstance(content, str):
                         continue
-                    if isinstance(content, str):
+                    if anchor is not None:
+                        if anchor["input_step"] is not None and step != anchor["input_step"]:
+                            continue
+                        if hashlib.sha256(content.encode()).hexdigest() != anchor["input_hash"]:
+                            continue
+                        result.group = (anchor["message_id"],)
+                    else:
+                        if type(step) is int and step <= turn.get("after_input_step", -1):
+                            continue
                         result.group = tuple(_request_group(content, turn, following))
                     if result.group:
                         result.input_offset = (path.name, actual_inode, stream.tell())
+                        result.input_start = stream.tell() - len(raw)
+                        result.input_hash = hashlib.sha256(content.encode()).hexdigest()
                         result.input_step = step if type(step) is int else None
                 elif result.group and kind == "PLANNER_RESPONSE" and record.get("source") == "MODEL":
+                    step = record.get("step_index")
+                    result.answer_step = step if type(step) is int else None
                     status = record.get("status")
                     result.terminal_status = status if status in ("CANCELED", "FAILED") else ""
                     if status == "DONE" and not record.get("tool_calls") and isinstance(content, str):
@@ -289,6 +310,17 @@ def _update(pane, session, topic, turn, *, completed=False, observation=None, **
             }
         else:
             startup.pop("last_agy_answer", None)
+        if (completed and observation and not observation.closed and observation.input_hash
+                and observation.input_offset and observation.input_start is not None):
+            name, inode, _ = observation.input_offset
+            watches = data.setdefault(_CONTINUATIONS, {}).setdefault(pane, [])
+            watches.append({
+                "session": session, "topic": topic, "conversation": current["conversation"],
+                "message_id": current["message_id"], "input_step": observation.input_step,
+                "input_hash": observation.input_hash, "position": [name, inode, observation.input_start],
+                "sent_hashes": [hashlib.sha256(observation.answer.encode()).hexdigest()],
+                "answer_step": observation.answer_step,
+            })
         if observation and observation.input_offset:
             # Queued items can share a claim offset. Once a USER_INPUT has
             # been answered it cannot serve again, even if its body quoted
@@ -368,6 +400,8 @@ def _reply(send, pane, topic, message_id, chunk, parse_mode=None, fallback=None)
 
 
 def _send_final(pane, session, topic, turn, send):
+    if turn.get("reply_topic", topic) != topic:
+        return
     final = NativeResponse(**turn["pending_reply"])
     for index, (chunk, parse_mode, fallback) in enumerate(telegram_parts(final.answer)):
         if index < turn["chunks_sent"]:
@@ -381,6 +415,108 @@ def _send_final(pane, session, topic, turn, send):
         if not _update(pane, session, topic, turn, **progress):
             return
     _update(pane, session, topic, turn, completed=True, observation=final)
+
+
+@lru_cache(maxsize=32)
+def _continuation_in_file(path, position, message_id, input_step, input_hash, signature):
+    # The stat signature invalidates the process-local read cache on append,
+    # rotation, or an in-place rewrite. Only the exact original native input
+    # can recover the anchor after a rotated log or a watcher restart.
+    anchor = {"message_id": message_id, "input_step": input_step, "input_hash": input_hash}
+    result = _turn_in_file(path, position, None, (), anchor=anchor)
+    if not result.group and position[0] == signature[0] and position[1]:
+        result = _turn_in_file(path, (0, 0), None, (), anchor=anchor)
+    return result
+
+
+def _read_continuation(watch):
+    name, inode, start = watch["position"]
+    for path in transcript_paths(watch["conversation"]):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        position = (inode, start) if path.name == name else (0, 0)
+        signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        result = _continuation_in_file(path, position, watch["message_id"], watch["input_step"],
+                                       watch["input_hash"], signature)
+        if result.group:
+            return result
+    return NativeResponse()
+
+
+def _save_continuation(pane, session, topic, watch, replacement):
+    applied = False
+    def change(data):
+        nonlocal applied
+        watches = data.get(_CONTINUATIONS, {}).get(pane, [])
+        if not _owns(data, pane, session, topic) or watch not in watches:
+            return
+        index = watches.index(watch)
+        if replacement is None:
+            watches.pop(index)
+            if not watches:
+                data[_CONTINUATIONS].pop(pane)
+        else:
+            watches[index] = replacement
+        applied = True
+    tg_sessions._with_lock(change)
+    return applied
+
+
+def _pump_continuation(pane, session, topic, conversation, idle, watch, send):
+    if watch["session"] != session or watch["topic"] != topic:
+        return
+    pending = watch.get("pending_reply")
+    if not pending:
+        result = _read_continuation(watch)
+        # A foreground status from a different conversation cannot describe
+        # this one. Its pinned journal still belongs to the original topic.
+        switched = bool(conversation and conversation != watch["conversation"])
+        if not (result.closed or switched or idle and conversation == watch["conversation"]):
+            return
+        digest = hashlib.sha256(result.answer.encode()).hexdigest()
+        last_step = watch.get("answer_step")
+        if (not result.answer or digest in watch["sent_hashes"] or
+                result.answer_step is not None and last_step is not None and result.answer_step < last_step):
+            if result.closed:
+                _save_continuation(pane, session, topic, watch, None)
+            return
+        pending = {"answer": result.answer, "step": result.answer_step, "closed": result.closed,
+                   "chunks_sent": 0}
+        staged = dict(watch, pending_reply=pending)
+        if not _save_continuation(pane, session, topic, watch, staged):
+            return
+        watch = staged
+    for index, (chunk, mode, fallback) in enumerate(telegram_parts(pending["answer"])):
+        if index < pending["chunks_sent"]:
+            continue
+        if not _reply(send, pane, topic, watch["message_id"], chunk, mode, fallback):
+            return
+        pending = dict(pending, chunks_sent=index + 1)
+        progress = dict(watch, pending_reply=pending)
+        if not _save_continuation(pane, session, topic, watch, progress):
+            return
+        watch = progress
+    finished = None
+    if not pending["closed"]:
+        finished = watch.copy()
+        finished.pop("pending_reply")
+        finished["sent_hashes"] = [*watch["sent_hashes"], hashlib.sha256(pending["answer"].encode()).hexdigest()]
+        finished["answer_step"] = pending["step"]
+    _save_continuation(pane, session, topic, watch, finished)
+
+
+def poll_closed_pane(pane, session, topic, *, send):
+    """Flush already bound answers from disk after this pane's CLI exits."""
+    data = tg_sessions._load()
+    if not _owns(data, pane, session, topic):
+        return
+    for watch in data.get(_CONTINUATIONS, {}).get(pane, []):
+        _pump_continuation(pane, session, topic, watch["conversation"], True, watch, send)
+    turn = data.get(_TURN_MAP, {}).get(pane)
+    if turn and turn["session"] == session and turn.get("pending_reply"):
+        _send_final(pane, session, topic, turn, send)
 
 
 def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True):
@@ -400,6 +536,8 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
         if turn:
             data = tg_sessions._load()
             turn = data.get(_TURN_MAP, {}).get(pane)
+    for watch in data.get(_CONTINUATIONS, {}).get(pane, []):
+        _pump_continuation(pane, session, topic, conversation, idle, watch, send)
     if not turn:
         return
     if turn["session"] != session:
@@ -441,11 +579,13 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
         # Keep the exact answer and its native group until Telegram acknowledges
         # every chunk, even if the CLI has since switched to a different chat.
         pending_reply = {
-            "answer": result.answer, "group": list(result.group),
+            "answer": result.answer, "group": list(result.group), "closed": result.closed,
+            "input_hash": result.input_hash, "input_start": result.input_start,
+            "answer_step": result.answer_step,
             "input_step": result.input_step,
             "input_offset": list(result.input_offset) if result.input_offset else None,
         }
-        if _update(pane, session, topic, turn, pending_reply=pending_reply):
+        if _update(pane, session, topic, turn, pending_reply=pending_reply, reply_topic=topic):
             _send_final(pane, session, topic, turn, send)
         return
     if not error:

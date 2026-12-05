@@ -1,8 +1,9 @@
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import agent_runtime as runtime
 import tg_resume
@@ -282,6 +283,134 @@ class WatcherResumeTests(TempStateMixin, unittest.TestCase):
             watcher.check_starting_sessions()  # затем очередь
             send.assert_called_once_with("%9", "привет")
         self.assertEqual(watcher.tg_sessions.get_effort("%9"), "ultracode")
+
+
+class NativeReplyResumeTests(TempStateMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.delivery = watcher.tg_agy_delivery
+        brain = patch.object(self.delivery, "BRAIN_DIR", Path(self.tmp) / "brain")
+        brain.start()
+        self.addCleanup(brain.stop)
+        self.send = Mock(return_value={"ok": True, "result": {"message_id": 88}})
+        for name, value in (("pane_exists", Mock(return_value=False)), ("tg_send", self.send),
+                            ("_poll_native_agy", Mock(side_effect=AssertionError("interactive poll"))),
+                            ("spawn_agent_session", Mock(side_effect=AssertionError("unexpected restart")))):
+            patched = patch.object(watcher, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.register("%1", "antigravity-old")
+        self.log = self.delivery.transcript_paths(SID)[0]
+        self.log.parent.mkdir(parents=True)
+        self.status = {"conversation_id": SID, "agent_state": "idle", "tool_confirmation_pending": False}
+
+    def register(self, pane, session, conversation=SID, topic=100):
+        watcher.tg_sessions.save_topic(pane, topic)
+        watcher.tg_sessions.save_agent(pane, "antigravity")
+        watcher.tg_sessions.save_session_id(pane, conversation)
+        watcher.tg_sessions.save_startup(pane, {
+            "session": session, "native": True, "ready": True, "resume_id": conversation,
+        })
+
+    def append(self, kind, text, step):
+        with self.log.open("a") as stream:
+            stream.write(json.dumps({"type": kind, "content": text, "status": "DONE", "step_index": step,
+                                     "source": "USER_EXPLICIT" if kind == "USER_INPUT" else "MODEL"}) + "\n")
+
+    def first_answer(self):
+        watcher.tg_sessions.queue_message("%1", "hello", 11)
+        status = dict(self.status, session="antigravity-old")
+        self.delivery.pump("%1", "antigravity-old", 100, status, submit=lambda _: True, send=self.send)
+        self.append("USER_INPUT", self.delivery.literal_prompt("hello", 11), 0)
+        self.append("PLANNER_RESPONSE", "First answer", 1)
+        self.delivery.pump("%1", "antigravity-old", 100, status, submit=Mock(), send=self.send)
+        self.assertEqual(self.send.call_args.args[0], "First answer")
+
+    def test_dead_panel_delivers_late_final_once_without_starting_cli_or_sending_input(self):
+        self.first_answer()
+        self.append("PLANNER_RESPONSE", "Background result", 2)
+        watcher.tg_sessions.queue_message("%1", "next", 12)
+        for _ in range(2):
+            watcher.check_starting_sessions()
+        self.assertEqual([item.args[0] for item in self.send.call_args_list], ["First answer", "Background result"])
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 11)
+        self.assertEqual(self.send.call_args.kwargs["topic_id"], 100)
+        self.assertEqual(watcher.tg_sessions.pending_messages("%1")[0]["message_id"], 12)
+        watcher.tg_sessions.cleanup_pane("%1")
+        self.append("PLANNER_RESPONSE", "after explicit close", 3)
+        watcher.check_starting_sessions()
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_registered_dead_pane_is_also_delivery_only(self):
+        self.first_answer()
+        self.append("PLANNER_RESPONSE", "After exit", 2)
+        with patch.object(watcher, "pane_exists", return_value=True), \
+                patch.object(watcher, "_topic_pane_is_live", return_value=True), \
+                patch.object(watcher, "_tmux_pane_is_dead", return_value=True):
+            watcher.check_starting_sessions()
+        self.assertEqual(self.send.call_args.args[0], "After exit")
+
+    def test_restored_pane_retries_only_unsent_continuation_chunks(self):
+        self.first_answer()
+        self.append("PLANNER_RESPONSE", "a" * 5000, 2)
+        self.send.side_effect = [{"ok": True, "result": {"message_id": 89}}, {"ok": False}]
+        watcher.check_starting_sessions()
+        pending = watcher.tg_sessions._load()["pane_to_agy_continuations"]["%1"][0]["pending_reply"]
+        self.assertEqual(pending["chunks_sent"], 1)
+        self.register("%9", "antigravity-new")
+        watcher._move_stale_pane_queues(100, "%9")
+        stored = watcher.tg_sessions._load()["pane_to_agy_continuations"]
+        self.assertNotIn("%1", stored)
+        self.assertEqual(stored["%9"][0]["session"], "antigravity-new")
+        self.send.side_effect = None
+        self.send.reset_mock()
+        watcher.check_starting_sessions()
+        self.send.assert_called_once()
+        self.assertLess(len(self.send.call_args.args[0]), 2500)
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 11)
+
+    def test_reused_pane_preserves_frozen_first_reply_without_replaying(self):
+        self.send.return_value = {"ok": False}
+        self.first_answer()
+        self.register("%1", "antigravity-new")
+        watcher._move_stale_pane_queues(100, "%1")
+        self.send.return_value = {"ok": True, "result": {"message_id": 89}}
+        self.send.reset_mock()
+        watcher.check_starting_sessions()
+        watcher.check_starting_sessions()
+        self.send.assert_called_once_with("First answer", topic_id=100, reply_to=11, parse_mode="HTML")
+
+    def test_reused_id_and_same_uuid_do_not_send_frozen_answer_to_other_topic(self):
+        self.send.return_value = {"ok": False}
+        self.first_answer()
+        self.register("%1", "antigravity-in-other-topic", topic=200)
+        watcher._move_stale_pane_queues(200, "%1")
+        self.send.reset_mock()
+        watcher.check_starting_sessions()
+        self.send.assert_not_called()
+        self.assertNotIn("%1", watcher.tg_sessions._load().get("pane_to_agy_turn", {}))
+
+    def test_legacy_frozen_answer_without_topic_cannot_claim_a_reused_id(self):
+        self.send.return_value = {"ok": False}
+        self.first_answer()
+        watcher.tg_sessions._with_lock(lambda data: data["pane_to_agy_turn"]["%1"].pop("reply_topic", None))
+        self.register("%1", "antigravity-restored")
+        watcher._move_stale_pane_queues(100, "%1")
+        self.send.reset_mock()
+        watcher.check_starting_sessions()
+        self.send.assert_not_called()
+        self.assertNotIn("%1", watcher.tg_sessions._load().get("pane_to_agy_turn", {}))
+
+    def test_restore_cannot_attach_watches_to_a_different_conversation_or_topic(self):
+        self.first_answer()
+        self.register("%8", "antigravity-other-topic", topic=200)
+        watcher._move_stale_pane_queues(200, "%8")
+        self.assertEqual(list(watcher.tg_sessions._load()["pane_to_agy_continuations"]), ["%1"])
+        self.register("%9", "antigravity-other-conversation", conversation=NEW_SID)
+        watcher._move_stale_pane_queues(100, "%9")
+        self.append("PLANNER_RESPONSE", "Other session's message", 2)
+        watcher.check_starting_sessions()
+        self.send.assert_called_once()
 
 
 class ClosePreservationTests(TempStateMixin, unittest.TestCase):
