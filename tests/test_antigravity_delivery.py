@@ -46,10 +46,10 @@ class NativeDeliveryTests(unittest.TestCase):
             stream.write(json.dumps(dict(type=kind, source=source, status=status,
                                          content=content, **fields)) + "\n")
 
-    def test_native_submission_waits_for_confirmed_idle(self):
+    def test_native_submission_waits_for_available_input(self):
         tg_sessions.queue_message(PANE, "say hello", 101)
         self.pump(session="antigravity-stale")
-        self.pump(agent_state="reviewing")
+        self.pump(agent_state="reviewing", tool_confirmation_pending=True)
         self.pump(agent_state="authenticating")
         self.pump(tool_confirmation_pending=True)
         self.pump(pending_input_count=1)
@@ -430,6 +430,45 @@ class NativeDeliveryTests(unittest.TestCase):
         self.append("PLANNER_RESPONSE", "early answer", step_index=283)
         self.pump()
         self.assertFalse(tg_sessions._load()["pane_to_agy_turn"])
+
+    def test_first_answer_reaches_telegram_while_plan_awaits_review(self):
+        tg_sessions.queue_message(PANE, "prepare a plan", 101)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("prepare a plan", 101), step_index=1)
+        self.append("PLANNER_RESPONSE", "sending a file", tool_calls=[{"name": "run_command"}], step_index=2)
+        self.pump(agent_state="reviewing")
+        self.send.assert_not_called()
+        self.append("PLANNER_RESPONSE", "Ready for review?", step_index=4)
+        tg_sessions.queue_message(PANE, "new message", 102)
+        self.pump(agent_state="reviewing", pending_input_count=1)
+        self.pump(agent_state="reviewing")
+        self.send.assert_called_once_with("Ready for review?", topic_id=TOPIC, reply_to=101, parse_mode="HTML")
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args.args, (delivery.literal_prompt("new message", 102),))
+        self.assertEqual(tg_sessions.pending_messages(PANE), [])
+
+    def test_review_continuation_after_file_retries_until_acknowledged(self):
+        self.start_continuation()
+        self.send.reset_mock()
+        self.append("PLANNER_RESPONSE", "", tool_calls=[{"name": "run_command"}], step_index=284)
+        self.append("GENERIC", "file sent", step_index=285)
+        self.pump(agent_state="reviewing")
+        self.send.assert_not_called()
+        self.append("PLANNER_RESPONSE", "Final report. Approve the plan?", step_index=286)
+        self.pump(agent_state="working")
+        self.pump(agent_state="reviewing", tool_confirmation_pending=True)
+        self.send.assert_not_called()
+        self.send.side_effect = [{"ok": False}, {"ok": True, "result": {"message_id": 108}}]
+        self.pump(agent_state="reviewing")
+        delivery._continuation_in_file.cache_clear()
+        self.pump(agent_state="reviewing")
+        self.pump()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args_list[0], self.send.call_args_list[1])
+        self.assertEqual(self.send.call_args.args[0], "Final report. Approve the plan?")
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 101)
+        self.assertEqual(tg_sessions.get_pane(108), PANE)
+        self.submit.assert_called_once()
 
     def test_late_answer_after_background_tools_survives_restart_and_notifies_once(self):
         self.start_continuation()

@@ -32,7 +32,7 @@ def native_idle(status):
 
 def native_accepts_input(status):
     return native_idle(status) or (
-        status.get("agent_state") in ("working", "tool_use")
+        status.get("agent_state") in ("working", "tool_use", "reviewing")
         and status.get("tool_confirmation_pending") is False
     )
 
@@ -464,7 +464,7 @@ def _save_continuation(pane, session, topic, watch, replacement):
     return applied
 
 
-def _pump_continuation(pane, session, topic, conversation, idle, watch, send):
+def _pump_continuation(pane, session, topic, conversation, ready_for_reply, watch, send):
     if watch["session"] != session or watch["topic"] != topic:
         return
     pending = watch.get("pending_reply")
@@ -473,7 +473,7 @@ def _pump_continuation(pane, session, topic, conversation, idle, watch, send):
         # A foreground status from a different conversation cannot describe
         # this one. Its pinned journal still belongs to the original topic.
         switched = bool(conversation and conversation != watch["conversation"])
-        if not (result.closed or switched or idle and conversation == watch["conversation"]):
+        if not (result.closed or switched or ready_for_reply and conversation == watch["conversation"]):
             return
         digest = hashlib.sha256(result.answer.encode()).hexdigest()
         last_step = watch.get("answer_step")
@@ -530,6 +530,11 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
     if not CONVERSATION_RE.fullmatch(conversation):
         conversation = ""
     idle = native_idle(status)
+    # During plan review the CLI can wait indefinitely for the user's decision.
+    # Deliver completed text here. The terminal composer is checked separately before any input.
+    ready_for_reply = idle or (
+        status.get("agent_state") == "reviewing" and status.get("tool_confirmation_pending") is False
+    )
     if (native_accepts_input(status) and data.get("pane_to_pending", {}).get(pane)
             and (not turn or not idle or turn.get("input_notice_sent"))):
         _submit_next(pane, session, topic, conversation, not idle, can_submit, submit)
@@ -537,7 +542,7 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
             data = tg_sessions._load()
             turn = data.get(_TURN_MAP, {}).get(pane)
     for watch in data.get(_CONTINUATIONS, {}).get(pane, []):
-        _pump_continuation(pane, session, topic, conversation, idle, watch, send)
+        _pump_continuation(pane, session, topic, conversation, ready_for_reply, watch, send)
     if not turn:
         return
     if turn["session"] != session:
@@ -575,7 +580,7 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
     elif (not error and status.get("agent_state") == "error"
           and not (result.group or turn.get("input_confirmed"))):
         error = "⚠️ Antigravity сообщил об ошибке. Проверь запрос в терминале."
-    if settled and result.answer and not error:
+    if (ready_for_reply or result.closed) and result.answer and not error:
         # Keep the exact answer and its native group until Telegram acknowledges
         # every chunk, even if the CLI has since switched to a different chat.
         pending_reply = {

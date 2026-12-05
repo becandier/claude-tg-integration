@@ -135,6 +135,27 @@ class NativeBusyInputTests(unittest.TestCase):
         self.assertFalse(tg_sessions._load().get("pane_to_pending", {}).get(PANE))
         self.send.assert_not_called()
 
+    def test_review_delivers_queued_text_only_to_a_verified_empty_composer(self):
+        self.report(0, agent_state="reviewing")
+        self.composer.return_value = "unavailable"
+        watcher.queue_if_blocked(PANE, "change the plan", 2, 100)
+        startup = tg_sessions._load()["pane_to_startup"][PANE]
+        self.composer.return_value = "draft"
+        watcher._poll_native_agy(PANE, startup, 100)
+        self.composer.return_value = "empty"
+        self.report(0, agent_state="reviewing", tool_confirmation_pending=True)
+        watcher._poll_native_agy(PANE, startup, 100)
+        self.paste.assert_not_called()
+        self.enter.assert_not_called()
+        self.assertEqual([m["message_id"] for m in tg_sessions.pending_messages(PANE)], [2])
+        self.report(0, agent_state="reviewing")
+        watcher._poll_native_agy(PANE, startup, 100)
+        watcher._poll_native_agy(PANE, startup, 100)
+        self.paste.assert_called_once_with(PANE, watcher.tg_agy_delivery.literal_prompt("change the plan", 2),
+                                           "tg-antigravity")
+        self.enter.assert_called_once_with(PANE, "Enter")
+        self.assertFalse(tg_sessions.pending_messages(PANE))
+
     def test_regular_poll_delivers_background_result_after_an_idle_reply(self):
         self.mock(watcher, "pane_exists", return_value=True)
         self.mock(watcher, "_topic_pane_is_live", return_value=True)
