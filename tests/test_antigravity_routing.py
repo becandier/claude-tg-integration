@@ -1,4 +1,6 @@
+import json
 import os
+import threading
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -137,17 +139,47 @@ class AntigravityRoutingTests(unittest.TestCase):
                 patch.object(watcher.subprocess, "run") as run:
             run.return_value.returncode = 0
             run.return_value.stderr = ""
-            run.return_value.stdout = "\x1b[32mGemini Pro: 75% remaining\x1b[0m\n"
-            watcher.handle_stats({"message_thread_id": 101, "message_id": 14})
-        self.assertEqual(run.call_args.args[0], ["/opt/agy", "usage"])
+            run.return_value.stdout = json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [
+                {"name": "Gemini Pro", "buckets": [{"id": "5h-pro", "window": "5h",
+                 "remaining_fraction": 0.75, "reset_time": "2099-01-02T03:04:05Z"}]},
+            ]}}})
+            watcher.handle_stats({"message_thread_id": 101, "message_id": 14}).result(timeout=2)
+        self.assertEqual(run.call_args.args[0], ["/opt/agy", "usage", "--json"])
         self.assertEqual(run.call_args.kwargs["cwd"], self.directory)
-        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
         self.assertEqual(send.call_args.kwargs, {"topic_id": 101})
         self.assertIn("gemini-pro", send.call_args.args[0])
         self.assertIn("Effort: max", send.call_args.args[0])
-        self.assertIn("Gemini Pro: 75% remaining", send.call_args.args[0])
+        self.assertIn("Gemini Pro", send.call_args.args[0])
+        self.assertIn("75%", send.call_args.args[0])
         self.assertNotIn("\x1b", send.call_args.args[0])
         capture.assert_not_called()
+
+    def test_slow_stats_does_not_block_updates_or_send_to_a_reassigned_topic(self):
+        tg_sessions.save_topic("%7", 101)
+        tg_sessions.save_agent("%7", AGENT.value)
+        started, release = threading.Event(), threading.Event()
+
+        def wait_for_usage(_pane):
+            started.set()
+            release.wait(timeout=3)
+            return "quota"
+
+        with patch.object(watcher, "pane_exists", return_value=True), patch.object(watcher, "tg_react"), \
+                patch.object(watcher, "_antigravity_stats", side_effect=wait_for_usage) as stats, \
+                patch.object(watcher, "tg_send") as send:
+            request = {"message_thread_id": 101, "message_id": 14}
+            task = watcher.handle_stats(request)
+            try:
+                self.assertTrue(started.wait(timeout=2))
+                self.assertFalse(task.done())
+                self.assertIs(task, watcher.handle_stats(request))
+                tg_sessions.save_topic("%7", 102)
+            finally:
+                release.set()
+                task.result(timeout=2)
+            stats.assert_called_once_with("%7")
+            send.assert_not_called()
 
     def test_long_project_names_use_short_picker_callbacks(self):
         project = "корень/" + "проект" * 10

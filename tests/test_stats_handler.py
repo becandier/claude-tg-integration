@@ -1,3 +1,4 @@
+import json
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -261,7 +262,8 @@ class AntigravityStatsTests(unittest.TestCase):
                     [], returncode, stdout, stderr,
                 )) as run:
             report = watcher._antigravity_stats("%9")
-        self.assertEqual(run.call_args.args[0], ["/guard/bin/agy", "usage"])
+        self.assertEqual(run.call_args.args[0], ["/guard/bin/agy", "usage", "--json"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
         self.assertIn("Gemini Sample", report)
         self.assertIn("Effort: high", report)
         return report
@@ -285,10 +287,25 @@ class AntigravityStatsTests(unittest.TestCase):
                 self.assertNotIn("Google сообщает", report)
                 self.assertNotIn(error, report)
 
-    def test_successful_usage_is_retained_and_stderr_ignored(self):
-        report = self.stats_for(stdout="quota available", stderr="private stderr", returncode=0)
-        self.assertIn("quota available", report)
-        self.assertNotIn("private stderr", report)
+    def test_success_renders_only_quota_fields(self):
+        payload = {"status": "SUCCESS", "response": "private text", "command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"id": "test-week", "remaining_fraction": 0.864,
+             "window": "weekly", "reset_time": "2099-01-03T10:00:00Z"}]},
+        ]}}}
+        report = self.stats_for(stdout=json.dumps(payload), stderr="private stderr", returncode=0)
+        self.assertIn("Gemini Models", report)
+        self.assertIn("86.4%", report)
+        self.assertNotIn("private", report)
+
+    def test_malformed_success_does_not_leak_the_cli_payload(self):
+        report = self.stats_for(stdout="private text", returncode=0)
+        self.assertIn("не вернул актуальные периоды", report)
+        self.assertNotIn("private text", report)
+
+    def test_quota_timeout_is_distinct_from_an_eligibility_denial(self):
+        with patch.object(watcher, "_run_agy_usage", side_effect=subprocess.TimeoutExpired("agy", 30)):
+            self.assertIn("не вернул лимиты за 30 с", watcher._agy_quota_report(None)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

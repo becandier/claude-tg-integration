@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime
 
 import tg_stats as stats
 
@@ -404,6 +405,51 @@ class ClaudeTranscriptContextTests(unittest.TestCase):
 
     def test_missing_file(self):
         self.assertIsNone(stats.read_claude_transcript_context("/nope.jsonl"))
+
+
+class AntigravityQuotaTests(unittest.TestCase):
+    def bucket(self, identifier, period="5h", remaining=.625, reset="2099-12-10T12:15:01.123456789+02:00"):
+        return dict(id=identifier, window=period, remaining_fraction=remaining, reset_time=reset)
+
+    def usage(self, *groups):
+        return {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": list(groups)}}}
+
+    def test_native_groups_show_remaining_percent_and_local_reset_once_per_id(self):
+        weekly = self.bucket("g-week", "weekly", remaining=1, reset="1970-01-01T00:00:00Z")
+        report = self.usage(
+            {"name": " Gemini   Models ", "buckets": [self.bucket("g-5h")]},
+            {"name": "Claude and GPT models", "buckets": [weekly, self.bucket("c-5h", remaining=.0578)]},
+            {"name": "Gemini Models", "buckets": [self.bucket("g-week"), self.bucket("g-zero", remaining=0)]},
+        )
+        local = datetime.fromisoformat("2099-12-10T12:15:01+02:00").astimezone().strftime("%d.%m %H:%M")
+        self.assertEqual(stats.antigravity_quota_lines(report), [
+            "📈 Остаток лимитов", "Gemini Models",
+            f"5 часов · 62.5% ████░░ · сброс {local}", f"5 часов · 0% ░░░░░░ · сброс {local}",
+            "Claude and GPT models", "Неделя · 100% ██████", f"5 часов · 5.8% ░░░░░░ · сброс {local}"])
+
+    def test_invalid_quota_and_expired_windows_cannot_expose_diagnostic_text(self):
+        bad = [self.bucket("used epoch", remaining=0, reset="1970-01-01T00:00:00Z"),
+               self.bucket("expired", reset="2000-01-01T00:00:00Z"),
+               self.bucket("no offset", reset="2099-12-05T05:30:01"),
+               self.bucket("invalid", reset="2099-13-05"), self.bucket("", remaining=1),
+               *[self.bucket("bad ratio", remaining=value)
+                 for value in (True, float("nan"), float("inf"), -.01, 1.01, "1")]]
+        report = self.usage(None, {"name": "empty", "buckets": bad})
+        for payload in (None, [], {"status": "SUCCESS", "command": "private"},
+                        {"status": "ERROR", "message": "private"}, self.usage(), report):
+            with self.subTest(payload=type(payload)):
+                self.assertEqual(stats.antigravity_quota_lines(payload), [])
+        valid = self.bucket("expired", "monthly", remaining=.25, reset="2099-12-10T12:15:01Z")
+        report["command"]["data"]["groups"].append(
+            {"name": "New\tPool", "buckets": [dict(valid, message="private diagnostic")]})
+        lines = stats.antigravity_quota_lines(report)
+        self.assertEqual(lines[:2], ["📈 Остаток лимитов", "New Pool"])
+        self.assertTrue(lines[2].startswith("monthly · 25% "))
+        self.assertNotIn("private", " ".join(lines))
+
+    def test_oversized_report_is_rejected(self):
+        report = self.usage({"name": "Unexpected", "buckets": [self.bucket(str(i)) for i in range(129)]})
+        self.assertEqual(stats.antigravity_quota_lines(report), [])
 
 
 class RenderTests(unittest.TestCase):

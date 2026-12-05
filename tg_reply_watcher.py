@@ -28,9 +28,11 @@ import mimetypes
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 
 from tg_config import load_config
+from tg_output import _text_chunks
 
 
 _cfg = load_config()
@@ -2501,7 +2503,10 @@ def _poll_native_agy(pane_id, state, topic_id):
                     notice += f"\nСохранённая модель: {configured}"
                     if configured_effort:
                         notice += f"\nСохранённый effort: {configured_effort}"
-                result = _run_agy_usage(state["project"])
+                try:
+                    result = _run_agy_usage(state["project"])
+                except (OSError, subprocess.TimeoutExpired):
+                    result = None
                 denial = _agy_usage_denial(result.stdout, result.stderr) if result else ""
                 notice += f"\n{denial or 'CLI ещё не сообщил активную модель.'}"
                 state["startup_diagnosed"] = True
@@ -3290,19 +3295,48 @@ def _agy_usage_denial(stdout, stderr):
     return ""
 
 
-def _run_agy_usage(project_dir):
+_AGY_STATS_TIMEOUT = 30
+_agy_stats_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="gemini-stats")
+_agy_stats_jobs = {}
+
+
+def _run_agy_usage(project_dir, *, quotas=False):
     binary = agy_models.agy_binary()
     if not binary:
         return None
+    args = [binary, "usage", "--json"] if quotas else [binary, "usage"]
+    return subprocess.run(
+        args, cwd=project_dir, stdin=subprocess.DEVNULL, capture_output=True,
+        encoding="utf-8", errors="replace", timeout=_AGY_STATS_TIMEOUT if quotas else 5,
+    )
+
+
+def _agy_quota_report(project_dir):
     try:
-        return subprocess.run(
-            [binary, "usage"],
-            cwd=project_dir, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("[Stats] Antigravity usage: %s", exc)
-        return None
+        result = _run_agy_usage(project_dir, quotas=True)
+    except subprocess.TimeoutExpired:
+        return [f"📈 Шлюз Gemini не вернул лимиты за {_AGY_STATS_TIMEOUT} с. Попробуй /stats ещё раз."]
+    except OSError:
+        return ["📈 Не удалось запустить защищённый лаунчер Gemini для чтения лимитов."]
+    if result is None:
+        return ["📈 Защищённый лаунчер Gemini недоступен."]
+
+    try:
+        payload = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        payload = None
+    if result.returncode == 0:
+        rows = tg_stats.antigravity_quota_lines(payload)
+        if rows:
+            return rows
+    denial = _agy_usage_denial(result.stdout, result.stderr)
+    if not denial and isinstance(payload, dict) and isinstance(payload.get("response"), str):
+        denial = _agy_usage_denial(payload["response"], "")
+    if denial:
+        return [f"📈 Лимиты недоступны. {denial}"]
+    if result.returncode:
+        return [f"📈 Лимиты: данные недоступны (код agy {result.returncode})."]
+    return ["📈 Antigravity не вернул актуальные периоды квот."]
 
 
 def _antigravity_stats(pane_id):
@@ -3324,18 +3358,34 @@ def _antigravity_stats(pane_id):
         model_line,
         f"Effort: {effort or 'по умолчанию'}",
     ]
-    result = _run_agy_usage(project_dir)
-    if result:
-        denial = _agy_usage_denial(result.stdout, result.stderr)
-        if denial:
-            lines += ["", f"📈 Лимиты недоступны. {denial}"]
-            return "\n".join(lines)
-        usage = _AGY_ANSI.sub("", result.stdout).strip()
-        if result.returncode == 0 and usage:
-            lines += ["", usage[:1750] + ("…" if len(usage) > 1750 else "")]
-            return "\n".join(lines)
-    lines += ["", "📈 Лимиты: данные недоступны"]
-    return "\n".join(lines)
+    return "\n".join([*lines, "", *_agy_quota_report(project_dir)])
+
+
+def _send_antigravity_stats(pane_id, topic_id, session):
+    try:
+        report = _antigravity_stats(pane_id)
+    except Exception as exc:
+        logger.error("[Stats] Antigravity report failed (%s)", type(exc).__name__)
+        report = "📈 Не удалось прочитать статистику Gemini. Попробуй /stats ещё раз."
+    data = tg_sessions._load()
+    if (data.get("pane_to_topic", {}).get(pane_id) != topic_id
+            or data.get("pane_to_agent", {}).get(pane_id) != AgentKind.ANTIGRAVITY.value
+            or data.get("pane_to_startup", {}).get(pane_id, {}).get("session") != session):
+        return
+    for chunk in _text_chunks(report, 4096):
+        tg_send(chunk, topic_id=topic_id)
+
+
+def _queue_antigravity_stats(pane_id, topic_id):
+    # Only the watcher thread owns this registry. Slow quota requests must not
+    # delay incoming messages, permission buttons or completed CLI replies.
+    session = tg_sessions._load().get("pane_to_startup", {}).get(pane_id, {}).get("session")
+    key = (pane_id, topic_id, session)
+    for finished in [job for job, future in _agy_stats_jobs.items() if future.done()]:
+        del _agy_stats_jobs[finished]
+    if key not in _agy_stats_jobs:
+        _agy_stats_jobs[key] = _agy_stats_pool.submit(_send_antigravity_stats, *key)
+    return _agy_stats_jobs[key]
 
 
 def handle_stats(msg):
@@ -3355,8 +3405,7 @@ def handle_stats(msg):
     agent = AgentKind(tg_sessions.get_agent(pane_id))
     tg_react(user_msg_id)
     if agent is AgentKind.ANTIGRAVITY:
-        tg_send(_antigravity_stats(pane_id), topic_id=topic_id)
-        return
+        return _queue_antigravity_stats(pane_id, topic_id)
     probe = probe_codex_stats if agent is AgentKind.CODEX else probe_claude_stats
     stats = probe(pane_id)
     tg_send(tg_stats.render_stats(stats), topic_id=topic_id, parse_mode="Markdown")

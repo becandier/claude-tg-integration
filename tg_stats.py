@@ -18,6 +18,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 CLAUDE_SESSIONS_DIR = os.path.expanduser("~/.claude/sessions")
 CLAUDE_PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
@@ -570,6 +571,73 @@ def read_claude_transcript_context(path: str, window: int = 0) -> ContextUsage |
 # ---------------------------------------------------------------------------
 
 _AGENT_TITLE = {"claude": "Claude Code", "codex": "Codex"}
+
+
+def antigravity_quota_lines(payload: dict | None) -> list[str]:
+    """Format the remaining account quotas reported by agy usage --json."""
+    if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
+        return []
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return []
+
+    def label(value):
+        if not isinstance(value, str):
+            return ""
+        printable = "".join(c for c in value if c.isprintable() or c.isspace())
+        return " ".join(printable.split())[:72]
+
+    now = datetime.now(timezone.utc)
+    periods = {"5h": "5 часов", "weekly": "Неделя"}
+    seen = set()
+    grouped = {}
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        name = label(group.get("name"))
+        for bucket in group["buckets"]:
+            if not isinstance(bucket, dict):
+                continue
+            identifier = label(bucket.get("id"))
+            remaining = bucket.get("remaining_fraction")
+            reset = bucket.get("reset_time")
+            if (not identifier or identifier in seen or type(remaining) not in (int, float)
+                    or not 0 <= remaining <= 1 or not isinstance(reset, str)):
+                continue
+            try:
+                # The CLI emits RFC 3339 nanoseconds; older macOS Python
+                # implementations of fromisoformat accept only microseconds.
+                reset = re.sub(r"\.(\d+)(?=Z|[+-]\d{2}:\d{2}$)",
+                               lambda m: "." + m[1][:6].ljust(6, "0"), reset)
+                date = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+                if date.tzinfo is None:
+                    continue
+                untouched = remaining == 1 and date.timestamp() == 0
+                if not untouched and date <= now:
+                    continue
+                resets = "" if untouched else date.astimezone().strftime(" · сброс %d.%m %H:%M")
+            except (ValueError, OverflowError, OSError):
+                continue
+
+            period = label(bucket.get("window"))
+            window = periods.get(period) or label(bucket.get("name")) or period or identifier
+            percent = max(0, remaining * 100)
+            amount = f"{percent:.1f}".removesuffix(".0")
+            grouped.setdefault(name, []).append(f"{window} · {amount}% {progress_bar(percent, 6)}{resets}")
+            seen.add(identifier)
+            if len(seen) > 128:
+                return []
+
+    if not grouped:
+        return []
+    lines = ["📈 Остаток лимитов"]
+    for name, windows in grouped.items():
+        if name:
+            lines.append(name)
+        lines.extend(windows)
+    return lines
 
 
 def render_stats(stats: SessionStats) -> str:
