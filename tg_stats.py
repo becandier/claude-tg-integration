@@ -640,6 +640,28 @@ def antigravity_quota_lines(payload: dict | None) -> list[str]:
     return lines
 
 
+def antigravity_context(status):
+    prefix = "🧠 Контекст"
+    context = status.get("context_window")
+    if not context:
+        return f"{prefix} · данных от CLI пока нет"
+    if context.get("awaiting_response"):
+        return f"{prefix} · замер появится после первого ответа"
+    used = format(context["used_tokens_estimate"], ",").replace(",", " ")
+    size = format(context["size"], ",").replace(",", " ")
+    remaining = context["remaining_percentage"]
+    used_percent = 100 - remaining
+
+    def percent(value):
+        return f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",") + "%"
+
+    return "\n".join((
+        f"{prefix} · осталось {percent(remaining)}",
+        f"{progress_bar(used_percent)}  {percent(used_percent)} занято",
+        f"≈{used} из {size} токенов",
+    ))
+
+
 def render_stats(stats: SessionStats) -> str:
     """Markdown-сообщение для Telegram: заголовок, контекст, лимиты."""
     head = [_AGENT_TITLE.get(stats.agent, stats.agent)]

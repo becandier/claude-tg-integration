@@ -103,19 +103,6 @@ def _normalize(session_name, payload):
     return status
 
 
-def context_line(status):
-    prefix = "🧠 Контекст"
-    context = status.get("context_window")
-    if not context:
-        return f"{prefix} · данных от CLI пока нет"
-    if context.get("awaiting_response"):
-        return f"{prefix} · замер появится после первого ответа"
-    used = format(context["used_tokens_estimate"], ",").replace(",", " ")
-    size = format(context["size"], ",").replace(",", " ")
-    remaining = f'{context["remaining_percentage"]:.2f}'.rstrip("0").rstrip(".").replace(".", ",")
-    return f"{prefix} · занято ≈{used} из {size} токенов · осталось {remaining}%"
-
-
 def record_status(pane_id, session_name, payload):
     """Accept an allowlisted report only for the registered native session."""
     if not _PANE_RE.fullmatch(pane_id) or not _SESSION_RE.fullmatch(session_name):

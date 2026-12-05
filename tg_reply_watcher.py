@@ -3357,7 +3357,7 @@ def _antigravity_stats(pane_id):
         f"📊 {AgentKind.ANTIGRAVITY.label}",
         model_line,
         f"Effort: {effort or 'по умолчанию'}",
-        tg_agy_status.context_line(status),
+        tg_stats.antigravity_context(status),
     ]
     return "\n".join([*lines, "", *_agy_quota_report(project_dir)])
 

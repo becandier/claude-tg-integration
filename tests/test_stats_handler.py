@@ -272,13 +272,26 @@ class AntigravityStatsTests(unittest.TestCase):
         report = self.stats_for(context_window={
             "size": 1048576, "used_tokens_estimate": 149317, "remaining_percentage": 85.76,
         })
-        context = "🧠 Контекст · занято ≈149 317 из 1 048 576 токенов · осталось 85,76%"
-        self.assertIn(context, report.splitlines())
+        context = "🧠 Контекст · осталось 85,76%\n█░░░░░░░░░  14,24% занято\n≈149 317 из 1 048 576 токенов"
+        self.assertIn(context, report)
         self.assertLess(report.index(context), report.index("📈"))
 
+    def test_context_graph_shows_occupied_share_at_both_ends(self):
+        for remaining, occupied, gauge in ((100, 0, "░" * 10), (0, 100, "█" * 10)):
+            with self.subTest(remaining=remaining):
+                report = self.stats_for(context_window={
+                    "size": 100, "used_tokens_estimate": occupied, "remaining_percentage": remaining,
+                })
+                self.assertIn(f"{gauge}  {occupied}% занято", report.splitlines())
+
     def test_context_before_first_response_and_with_older_status(self):
-        self.assertIn("замер появится после первого ответа", self.stats_for(context_window={"awaiting_response": True}))
-        self.assertIn("🧠 Контекст · данных от CLI пока нет", self.stats_for())
+        for status, expected in (
+            ({"context_window": {"awaiting_response": True}}, "замер появится после первого ответа"),
+            ({}, "данных от CLI пока нет"),
+        ):
+            report = self.stats_for(**status)
+            self.assertIn(f"🧠 Контекст · {expected}", report)
+            self.assertNotRegex(report, "[█░]")
 
     def test_exact_location_denial_uses_fixed_message_and_omits_raw_error(self):
         message = self.denial + ", because it is not currently available in your location."
