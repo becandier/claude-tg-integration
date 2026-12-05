@@ -252,11 +252,11 @@ class AgentKindTests(unittest.TestCase):
 class AntigravityStatsTests(unittest.TestCase):
     denial = "Eligibility check failed: Your current account is not eligible for Antigravity"
 
-    def stats_for(self, stdout="", stderr="", returncode=1):
+    def stats_for(self, stdout="", stderr="", returncode=1, **status):
         with patch.object(watcher.tg_sessions, "get_model_settings", return_value=("", "")), \
                 patch.object(watcher.tg_sessions, "_load", return_value={"pane_to_startup": {"%9": {"native": True}}}), \
                 patch.object(watcher.tg_agy_status, "native_status", return_value={
-                    "display_name": "Gemini Sample", "effort": "high",
+                    "display_name": "Gemini Sample", "effort": "high", **status,
                 }), patch.object(watcher.agy_models, "agy_binary", return_value="/guard/bin/agy"), \
                 patch.object(watcher.subprocess, "run", return_value=subprocess.CompletedProcess(
                     [], returncode, stdout, stderr,
@@ -267,6 +267,18 @@ class AntigravityStatsTests(unittest.TestCase):
         self.assertIn("Gemini Sample", report)
         self.assertIn("Effort: high", report)
         return report
+
+    def test_context_line_survives_quota_failure(self):
+        report = self.stats_for(context_window={
+            "size": 1048576, "used_tokens_estimate": 149317, "remaining_percentage": 85.76,
+        })
+        context = "🧠 Контекст · занято ≈149 317 из 1 048 576 токенов · осталось 85,76%"
+        self.assertIn(context, report.splitlines())
+        self.assertLess(report.index(context), report.index("📈"))
+
+    def test_context_before_first_response_and_with_older_status(self):
+        self.assertIn("замер появится после первого ответа", self.stats_for(context_window={"awaiting_response": True}))
+        self.assertIn("🧠 Контекст · данных от CLI пока нет", self.stats_for())
 
     def test_exact_location_denial_uses_fixed_message_and_omits_raw_error(self):
         message = self.denial + ", because it is not currently available in your location."

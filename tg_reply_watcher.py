@@ -3344,8 +3344,8 @@ def _antigravity_stats(pane_id):
     data = tg_sessions._load()
     project_dir = data.get("pane_to_project", {}).get(pane_id) or None
     native = data.get("pane_to_startup", {}).get(pane_id, {}).get("native") is True
+    status = tg_agy_status.native_status(pane_id) if native else {}
     if native:
-        status = tg_agy_status.native_status(pane_id)
         model_line = _agy_live_model_line(status)
         effort = status.get("effort") or "не указан"
     else:
@@ -3357,6 +3357,7 @@ def _antigravity_stats(pane_id):
         f"📊 {AgentKind.ANTIGRAVITY.label}",
         model_line,
         f"Effort: {effort or 'по умолчанию'}",
+        tg_agy_status.context_line(status),
     ]
     return "\n".join([*lines, "", *_agy_quota_report(project_dir)])
 

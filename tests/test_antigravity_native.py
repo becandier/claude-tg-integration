@@ -335,6 +335,48 @@ class NativeStatusTests(unittest.TestCase):
         self.assertEqual(tg_resume.get(100)["session_id"], SID)
         self.assertNotIn("private", Path(tg_sessions.SESSIONS_FILE).read_text())
 
+    def test_context_uses_native_gauge_and_resets_with_conversation(self):
+        self.register()
+        window = {
+            "context_window_size": 1048576, "used_percentage": 14.24, "remaining_percentage": 85.76,
+            "total_input_tokens": 88244, "total_output_tokens": 61074,
+            "current_usage": {"input_tokens": 63382, "output_tokens": 346, "private": "private text"},
+        }
+        status.record_status(PANE, SESSION, {**self.payload, "context_window": window})
+        self.assertEqual(status.native_status(PANE)["context_window"], {
+            "size": 1048576, "used_tokens_estimate": 149317, "remaining_percentage": 85.76,
+        })
+        self.assertNotIn("private", Path(tg_sessions.SESSIONS_FILE).read_text())
+        status.record_status(PANE, SESSION, {
+            "conversation_id": "", "context_window": {**window, "current_usage": None},
+        })
+        self.assertEqual(status.native_status(PANE)["context_window"], {"awaiting_response": True})
+        status.record_status(PANE, SESSION, {"context_window": {"context_window_size": 0}})
+        self.assertNotIn("context_window", status.native_status(PANE))
+
+    def test_context_handles_boundary_and_missing_percentages(self):
+        for percentages, used, remaining in (
+            ({"used_percentage": 0}, 0, 100),
+            ({"remaining_percentage": 0}, 200000, 0),
+            ({"remaining_percentage": 87.5}, 25000, 87.5),
+        ):
+            with self.subTest(percentages=percentages):
+                window = {"context_window_size": 200000, "current_usage": {}, **percentages}
+                context = status._normalize(SESSION, {"context_window": window})["context_window"]
+                self.assertEqual(context, {
+                    "size": 200000, "used_tokens_estimate": used, "remaining_percentage": remaining,
+                })
+
+    def test_unavailable_or_malformed_window_never_becomes_a_zero_measurement(self):
+        valid = {"context_window_size": 200000, "current_usage": {}, "used_percentage": 10}
+        for window in (
+            None, {}, {**valid, "context_window_size": 0}, {**valid, "context_window_size": True},
+            {**valid, "current_usage": "bad"}, {**valid, "used_percentage": float("nan")},
+            {**valid, "used_percentage": 101}, {**valid, "used_percentage": False},
+        ):
+            with self.subTest(window=window):
+                self.assertNotIn("context_window", status._normalize(SESSION, {"context_window": window}))
+
     def test_ignores_report_from_reused_pane_or_old_generation(self):
         self.register(status_session="antigravity-456")
 
