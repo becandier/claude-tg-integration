@@ -168,7 +168,7 @@ class ResumeArgvTests(unittest.TestCase):
         self.assertEqual(runtime.resume_cli_settings(claude, "Fable 5.1", "xhigh"), ("fable", "xhigh", ""))
         self.assertEqual(runtime.resume_cli_settings(claude, "Opus 5 (1M context)", "ultracode"),
                          ("opus", "", "ultracode"))
-        self.assertEqual(runtime.resume_cli_settings(codex, "gpt-6-sol", "ultra"), ("gpt-6-sol", "", "ultra"))
+        self.assertEqual(runtime.resume_cli_settings(codex, "gpt-6-sol", "ultra"), ("gpt-6-sol", "ultra", ""))
         self.assertEqual(runtime.resume_cli_settings(codex, "", ""), ("", "", ""))
 
 

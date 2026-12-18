@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import time
 
+import tg_agy_status
 import tg_sessions
 from tg_codex_submit_hook import PROMPT_MARKER
 from tg_output import telegram_parts
@@ -18,9 +19,106 @@ from tg_output import telegram_parts
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 CONVERSATION_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 INPUT_NOTICE_DELAY = 90
+CONFIRMED_IDLE_ERROR_DELAY = 15
 _TURN_MAP = "pane_to_agy_turn"
 _FOLLOWING_MAP = "pane_to_agy_following"
 _CONTINUATIONS = "pane_to_agy_continuations"
+_MIRROR_MAP = "pane_to_agy_mirror"
+_TG_MARKER_RE = re.compile(r"(?:^|\n)" + re.escape(PROMPT_MARKER) + r" \[tg-message-id:\d+\] ")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_TUI_BORDER_RE = re.compile(r"[╭╰┌└]?[─━]{3,}[╮╯┐┘]?")
+_TUI_ERROR_HEAD_RE = re.compile(r"^(?:⚠|✕|✗|✖|❌)\s*(.+)$")
+_TUI_ERROR_DETAIL_RE = re.compile(r"^\s+⎿\s*(.*)$")
+_TUI_FOOTER_HINTS = ("? for shortcuts", "esc to cancel", "↑/↓ navigate", "enter confirm", "enter select")
+_MAX_TERMINAL_ERROR_LEN = 800
+
+
+def extract_terminal_error(screen_text: str, message_id) -> str:
+    """Extract an Antigravity CLI error block printed right after this message_id in the TUI."""
+    if not screen_text or message_id is None:
+        return ""
+    raw_lines = [_ANSI_RE.sub("", line).rstrip() for line in screen_text.splitlines()]
+    # Trim the bottom composer and footer so drafts or status bars are never scanned.
+    non_empty = [i for i, line in enumerate(raw_lines) if line.strip()]
+    if not non_empty:
+        return ""
+    tail_footer = " ".join(raw_lines[i].strip().lower() for i in non_empty[-4:])
+    cutoff = len(raw_lines)
+    if any(hint in tail_footer for hint in _TUI_FOOTER_HINTS):
+        borders = [i for i, line in enumerate(raw_lines) if _TUI_BORDER_RE.fullmatch(line.strip())]
+        last_non_empty = non_empty[-1]
+        # Trim only the active bottom composer/drawer borders right above the footer.
+        # When an overlay (e.g. feedback survey) replaces the composer, the last border
+        # belongs to an earlier turn separator and must not hide the error below it.
+        if borders and last_non_empty - borders[-1] <= 4:
+            after_last = [raw_lines[k] for k in range(borders[-1] + 1, last_non_empty + 1) if raw_lines[k].strip()]
+            if not any(
+                ln.startswith("> ") or _TUI_ERROR_HEAD_RE.match(ln) or "[tg-message-id:" in ln
+                for ln in after_last
+            ):
+                if len(borders) >= 2:
+                    between = raw_lines[borders[-2] + 1:borders[-1]]
+                    if not any(
+                        _TUI_ERROR_HEAD_RE.match(ln) or "[tg-message-id:" in ln
+                        for ln in between
+                    ):
+                        cutoff = borders[-2]
+                    else:
+                        cutoff = borders[-1]
+                else:
+                    cutoff = borders[-1]
+    body = raw_lines[:cutoff]
+
+    needle = f"[tg-message-id:{message_id}]"
+    marker_idx = -1
+    for i, line in enumerate(body):
+        if needle in line:
+            marker_idx = i
+    if marker_idx < 0:
+        return ""
+
+    i = marker_idx + 1
+    while i < len(body):
+        line = body[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if _TUI_BORDER_RE.fullmatch(stripped) or line.startswith("> ") or stripped.startswith("┃"):
+            break
+        match = _TUI_ERROR_HEAD_RE.match(line)
+        if not match:
+            i += 1
+            continue
+        title = match.group(1).strip()
+        details: list[str] = []
+        j = i + 1
+        while j < len(body):
+            sub = body[j]
+            sub_stripped = sub.strip()
+            if not sub_stripped or _TUI_BORDER_RE.fullmatch(sub_stripped) or sub.startswith("> ") or sub_stripped.startswith("┃"):
+                break
+            detail_match = _TUI_ERROR_DETAIL_RE.match(sub)
+            if detail_match:
+                part = detail_match.group(1).strip()
+                if part:
+                    details.append(part)
+                j += 1
+                continue
+            if sub.startswith("  ") or sub_stripped.startswith("Error ID:"):
+                details.append(sub_stripped)
+                j += 1
+                continue
+            break
+        detail_text = " ".join(details).strip()
+        if title and detail_text:
+            msg = f"⚠️ Antigravity ({title}): {detail_text}"
+        else:
+            msg = f"⚠️ Antigravity: {title or detail_text}"
+        if len(msg) > _MAX_TERMINAL_ERROR_LEN:
+            msg = msg[:_MAX_TERMINAL_ERROR_LEN - 1].rstrip() + "…"
+        return msg
+    return ""
 
 
 def native_idle(status):
@@ -122,11 +220,24 @@ class NativeResponse:
     answer: str = ""
     closed: bool = False
     terminal_status: str = ""
+    terminal_error: str = ""
     input_step: int | None = None
     input_offset: tuple | None = None
     input_start: int | None = None
     input_hash: str = ""
     answer_step: int | None = None
+
+
+def _format_agy_error(result: NativeResponse, terminal_error_from_tui: str = "") -> str:
+    if terminal_error_from_tui:
+        return terminal_error_from_tui
+    detail = (result.terminal_error or "").strip()
+    if detail:
+        msg = f"⚠️ Antigravity завершил этот запрос с ошибкой: {detail}"
+        if len(msg) > _MAX_TERMINAL_ERROR_LEN:
+            msg = msg[:_MAX_TERMINAL_ERROR_LEN - 1].rstrip() + "…"
+        return msg
+    return "⚠️ Antigravity завершил этот запрос с ошибкой. Подробности в терминале."
 
 
 def _turn_in_file(path, position, turn, following, *, anchor=None):
@@ -182,11 +293,33 @@ def _turn_in_file(path, position, turn, following, *, anchor=None):
                     step = record.get("step_index")
                     result.answer_step = step if type(step) is int else None
                     status = record.get("status")
-                    result.terminal_status = status if status in ("CANCELED", "FAILED") else ""
-                    if status == "DONE" and not record.get("tool_calls") and isinstance(content, str):
+                    result.terminal_status = status if status in ("CANCELED", "FAILED", "ERROR") else ""
+                    if result.terminal_status:
+                        err_val = record.get("error")
+                        result.terminal_error = err_val.strip() if isinstance(err_val, str) else ""
+                    else:
+                        result.terminal_error = ""
+                    tool_calls = record.get("tool_calls")
+                    # Allow text accompanying ask_question so interactive questions aren't swallowed.
+                    only_question = (
+                        isinstance(tool_calls, list) and bool(tool_calls)
+                        and all(isinstance(tc, dict) and tc.get("name") == "ask_question" for tc in tool_calls)
+                    )
+                    if status == "DONE" and (not tool_calls or only_question) and isinstance(content, str):
                         result.answer = content.strip()
                     else:
                         result.answer = ""
+                elif result.group and kind == "ERROR_MESSAGE":
+                    step = record.get("step_index")
+                    if type(step) is int:
+                        result.answer_step = step
+                    result.terminal_status = "ERROR"
+                    err_val = record.get("error")
+                    if not (isinstance(err_val, str) and err_val.strip()) and isinstance(content, str):
+                        err_val = content
+                    if isinstance(err_val, str) and err_val.strip():
+                        result.terminal_error = err_val.strip()
+                    result.answer = ""
     except OSError:
         return NativeResponse()
     return result
@@ -223,7 +356,7 @@ def _claim(pane, session, topic, conversation, *, working):
         if head and (head["session"] != session
                      or head["conversation"] and conversation and head["conversation"] != conversation):
             return
-        if head and not working and not head.get("input_notice_sent"):
+        if head and not working and not head.get("input_notice_sent") and not head.get("confirmed_idle_stale"):
             return
         following = data.get(_FOLLOWING_MAP, {}).get(pane, [])
         last = following[-1] if following else head
@@ -399,6 +532,16 @@ def _reply(send, pane, topic, message_id, chunk, parse_mode=None, fallback=None)
     return None
 
 
+def _mark_post_delivery_state(pane: str, conversation: str) -> None:
+    """Set 🟡 if background subagents/tasks are still running, otherwise 🟢 completed."""
+    live_status = tg_agy_status.native_status(pane)
+    db_path = BRAIN_DIR.parent / "conversation_summaries.db"
+    if tg_agy_status.agy_has_active_work(live_status, conversation, db_path=db_path):
+        tg_sessions.save_runtime_state(pane, "working", detail="subagents")
+    else:
+        tg_sessions.save_runtime_state(pane, "completed", detail="delivered")
+
+
 def _send_final(pane, session, topic, turn, send):
     if turn.get("reply_topic", topic) != topic:
         return
@@ -414,7 +557,8 @@ def _send_final(pane, session, topic, turn, send):
             progress["first_reply_id"] = receipt["result"]["message_id"]
         if not _update(pane, session, topic, turn, **progress):
             return
-    _update(pane, session, topic, turn, completed=True, observation=final)
+    if _update(pane, session, topic, turn, completed=True, observation=final):
+        _mark_post_delivery_state(pane, turn.get("conversation", ""))
 
 
 @lru_cache(maxsize=32)
@@ -464,7 +608,7 @@ def _save_continuation(pane, session, topic, watch, replacement):
     return applied
 
 
-def _pump_continuation(pane, session, topic, conversation, ready_for_reply, watch, send):
+def _pump_continuation(pane, session, topic, conversation, ready_for_reply, watch, send, read_terminal_error=None):
     if watch["session"] != session or watch["topic"] != topic:
         return
     pending = watch.get("pending_reply")
@@ -475,15 +619,27 @@ def _pump_continuation(pane, session, topic, conversation, ready_for_reply, watc
         switched = bool(conversation and conversation != watch["conversation"])
         if not (result.closed or switched or ready_for_reply and conversation == watch["conversation"]):
             return
-        digest = hashlib.sha256(result.answer.encode()).hexdigest()
         last_step = watch.get("answer_step")
-        if (not result.answer or digest in watch["sent_hashes"] or
-                result.answer_step is not None and last_step is not None and result.answer_step < last_step):
+        step_regressed = (
+            result.answer_step is not None and last_step is not None and result.answer_step < last_step
+        )
+        is_error = False
+        payload_text = result.answer
+        if not payload_text and result.terminal_status in ("FAILED", "ERROR") and not step_regressed:
+            tui_err = (
+                read_terminal_error(watch["message_id"])
+                if read_terminal_error is not None and not switched and not result.closed
+                else ""
+            )
+            payload_text = _format_agy_error(result, tui_err)
+            is_error = True
+        digest = hashlib.sha256(payload_text.encode()).hexdigest() if payload_text else ""
+        if not payload_text or digest in watch["sent_hashes"] or step_regressed:
             if result.closed:
                 _save_continuation(pane, session, topic, watch, None)
             return
-        pending = {"answer": result.answer, "step": result.answer_step, "closed": result.closed,
-                   "chunks_sent": 0}
+        pending = {"answer": payload_text, "step": result.answer_step, "closed": result.closed,
+                   "chunks_sent": 0, "is_error": is_error}
         staged = dict(watch, pending_reply=pending)
         if not _save_continuation(pane, session, topic, watch, staged):
             return
@@ -504,7 +660,285 @@ def _pump_continuation(pane, session, topic, conversation, ready_for_reply, watc
         finished.pop("pending_reply")
         finished["sent_hashes"] = [*watch["sent_hashes"], hashlib.sha256(pending["answer"].encode()).hexdigest()]
         finished["answer_step"] = pending["step"]
-    _save_continuation(pane, session, topic, watch, finished)
+    if _save_continuation(pane, session, topic, watch, finished):
+        if pending.get("is_error"):
+            tg_sessions.save_runtime_state(pane, "error", detail="delivery_error", error=pending["answer"][:200])
+        else:
+            _mark_post_delivery_state(pane, watch.get("conversation", ""))
+
+
+def _is_telegram_user_input(content):
+    request = content
+    if content.startswith("<USER_REQUEST>\n"):
+        request = content[len("<USER_REQUEST>\n"):].rsplit("\n</USER_REQUEST>", 1)[0]
+    return bool(_TG_MARKER_RE.search(request))
+
+
+def _active_transcript_path(conversation):
+    paths = transcript_paths(conversation)
+    for path in paths:
+        if path.is_file():
+            return path
+    return paths[0] if paths else None
+
+
+def _last_user_input_owner(path):
+    owner = "unknown"
+    try:
+        with path.open("rb") as stream:
+            for raw in stream:
+                if not raw.endswith(b"\n"):
+                    break
+                try:
+                    record = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if (record.get("type") == "USER_INPUT"
+                        and record.get("source") == "USER_EXPLICIT"
+                        and record.get("status") == "DONE"
+                        and isinstance(record.get("content"), str)):
+                    owner = "telegram" if _is_telegram_user_input(record["content"]) else "terminal"
+    except OSError:
+        return "unknown"
+    return owner
+
+
+def _save_mirror(pane, session, topic, expected, replacement):
+    applied = False
+
+    def change(data):
+        nonlocal applied
+        mirrors = data.setdefault(_MIRROR_MAP, {})
+        current = mirrors.get(pane)
+        if not _owns(data, pane, session, topic):
+            return
+        if expected is not None and current != expected:
+            return
+        if replacement is None:
+            mirrors.pop(pane, None)
+        else:
+            mirrors[pane] = replacement
+        applied = True
+
+    tg_sessions._with_lock(change)
+    return applied
+
+
+def _init_terminal_mirror(pane, session, topic, conversation):
+    path = _active_transcript_path(conversation)
+    if path is not None and path.is_file():
+        inode, size = _path_position(path)
+        mirror = {
+            "session": session, "topic": topic, "conversation": conversation,
+            "file": path.name, "inode": inode, "offset": size,
+            "owner": _last_user_input_owner(path),
+            "sent_hashes": [], "last_step": None,
+        }
+    else:
+        mirror = {
+            "session": session, "topic": topic, "conversation": conversation,
+            "file": path.name if path is not None else "", "inode": 0, "offset": 0,
+            "owner": "unknown", "sent_hashes": [], "last_step": None,
+        }
+    if _save_mirror(pane, session, topic, None, mirror):
+        return mirror
+    return None
+
+
+def _scan_terminal_mirror(path, mirror):
+    actual_inode, size = _path_position(path)
+    same_file = (path.name == mirror.get("file") and actual_inode == mirror.get("inode"))
+    start_offset = mirror.get("offset", 0) if same_file and mirror.get("offset", 0) <= size else 0
+    if same_file and start_offset == size:
+        return None
+    owner = mirror.get("owner", "unknown") if same_file and start_offset > 0 else "unknown"
+    safe_offset = start_offset
+    safe_owner = owner
+    reset_hashes = False
+    candidate_answer = ""
+    candidate_step = None
+    candidate_end = None
+    closed = False
+    next_offset = start_offset
+    try:
+        with path.open("rb") as stream:
+            if start_offset:
+                stream.seek(start_offset)
+            while True:
+                line_start = stream.tell()
+                raw = stream.readline()
+                if not raw or not raw.endswith(b"\n"):
+                    break
+                line_end = stream.tell()
+                try:
+                    record = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                kind = record.get("type")
+                content = record.get("content")
+                if kind == "USER_INPUT":
+                    if record.get("source") != "USER_EXPLICIT" or record.get("status") != "DONE":
+                        continue
+                    if not isinstance(content, str):
+                        continue
+                    if candidate_answer:
+                        closed = True
+                        next_offset = line_start
+                        break
+                    owner = "telegram" if _is_telegram_user_input(content) else "terminal"
+                    safe_offset = line_end
+                    safe_owner = owner
+                    reset_hashes = True
+                elif kind == "PLANNER_RESPONSE" and record.get("source") == "MODEL":
+                    if owner == "terminal":
+                        step = record.get("step_index")
+                        status = record.get("status")
+                        tool_calls = record.get("tool_calls")
+                        only_question = (
+                            isinstance(tool_calls, list) and bool(tool_calls)
+                            and all(isinstance(tc, dict) and tc.get("name") == "ask_question" for tc in tool_calls)
+                        )
+                        if status == "DONE" and (not tool_calls or only_question) and isinstance(content, str) and content.strip():
+                            candidate_answer = content.strip()
+                            candidate_step = step if type(step) is int else None
+                            candidate_end = line_end
+                        else:
+                            candidate_answer = ""
+                            candidate_step = None
+                            candidate_end = None
+                    elif owner == "telegram":
+                        safe_offset = line_end
+                        safe_owner = "telegram"
+    except OSError:
+        return None
+    return {
+        "file": path.name, "inode": actual_inode,
+        "safe_offset": safe_offset, "safe_owner": safe_owner, "reset_hashes": reset_hashes,
+        "answer": candidate_answer, "step": candidate_step,
+        "next_offset": next_offset if closed else (candidate_end if candidate_end is not None else safe_offset),
+        "next_owner": owner, "closed": closed,
+    }
+
+
+def _pump_terminal_mirror(pane, session, topic, conversation, ready_for_reply, send):
+    if not conversation:
+        return
+    data = tg_sessions._load()
+    if not _owns(data, pane, session, topic):
+        return
+    mirror = data.get(_MIRROR_MAP, {}).get(pane)
+    if (not mirror or mirror.get("session") != session
+            or mirror.get("topic") != topic or mirror.get("conversation") != conversation):
+        _init_terminal_mirror(pane, session, topic, conversation)
+        return
+    pending = mirror.get("pending_reply")
+    if not pending:
+        # Preserve strict chronological order if an earlier Telegram continuation is still flushing.
+        if data.get(_CONTINUATIONS, {}).get(pane):
+            return
+        path = _active_transcript_path(conversation)
+        if path is None or not path.is_file():
+            return
+        scan = _scan_terminal_mirror(path, mirror)
+        if not scan:
+            return
+        if scan["answer"] and (ready_for_reply or scan["closed"]):
+            digest = hashlib.sha256(scan["answer"].encode()).hexdigest()
+            sent_hashes = [] if scan["reset_hashes"] else list(mirror.get("sent_hashes", []))
+            last_step = None if scan["reset_hashes"] else mirror.get("last_step")
+            already_sent = (
+                digest in sent_hashes
+                or (scan["step"] is not None and last_step is not None and scan["step"] <= last_step)
+            )
+            if already_sent:
+                updated = dict(
+                    mirror,
+                    file=scan["file"], inode=scan["inode"],
+                    offset=scan["next_offset"], owner=scan["next_owner"],
+                    sent_hashes=sent_hashes, last_step=last_step,
+                )
+                _save_mirror(pane, session, topic, mirror, updated)
+                return
+            pending = {
+                "answer": scan["answer"], "step": scan["step"], "chunks_sent": 0,
+                "file": scan["file"], "inode": scan["inode"],
+                "next_offset": scan["next_offset"], "next_owner": scan["next_owner"],
+                "reset_hashes": scan["reset_hashes"], "closed": scan["closed"],
+            }
+            staged = dict(mirror, pending_reply=pending)
+            if not _save_mirror(pane, session, topic, mirror, staged):
+                return
+            mirror = staged
+        elif scan["safe_offset"] > mirror.get("offset", 0) or scan["inode"] != mirror.get("inode") or scan["file"] != mirror.get("file"):
+            updated = dict(
+                mirror,
+                file=scan["file"], inode=scan["inode"],
+                offset=scan["safe_offset"], owner=scan["safe_owner"],
+            )
+            if scan["reset_hashes"]:
+                updated["sent_hashes"] = []
+                updated["last_step"] = None
+            _save_mirror(pane, session, topic, mirror, updated)
+            return
+        else:
+            return
+    for index, (chunk, mode, fallback) in enumerate(telegram_parts(pending["answer"])):
+        if index < pending["chunks_sent"]:
+            continue
+        if not _reply(send, pane, topic, None, chunk, mode, fallback):
+            return
+        pending = dict(pending, chunks_sent=index + 1)
+        progress = dict(mirror, pending_reply=pending)
+        if not _save_mirror(pane, session, topic, mirror, progress):
+            return
+        mirror = progress
+    sent_hashes = [] if pending.get("reset_hashes") else list(mirror.get("sent_hashes", []))
+    sent_hashes = (sent_hashes + [hashlib.sha256(pending["answer"].encode()).hexdigest()])[-16:]
+    finished = dict(
+        mirror,
+        file=pending["file"], inode=pending["inode"],
+        offset=pending["next_offset"], owner=pending["next_owner"],
+        sent_hashes=sent_hashes, last_step=pending.get("step"),
+    )
+    finished.pop("pending_reply", None)
+    if _save_mirror(pane, session, topic, mirror, finished):
+        _mark_post_delivery_state(pane, conversation)
+
+
+def mark_turn_interrupted(pane):
+    """Mark the active Antigravity turn as interrupted by the user so CANCELED is retired silently."""
+    marked = False
+
+    def change(data):
+        nonlocal marked
+        turn = data.get(_TURN_MAP, {}).get(pane)
+        if isinstance(turn, dict) and not turn.get("pending_reply"):
+            turn["interrupted_by_user"] = True
+            marked = True
+
+    tg_sessions._with_lock(change)
+    return marked
+
+
+def retire_interrupted_turn(pane):
+    """Drop an interrupted active turn (and any stale queued siblings) once the CLI returns to idle."""
+    retired = False
+
+    def change(data):
+        nonlocal retired
+        turns = data.get(_TURN_MAP, {})
+        turn = turns.get(pane)
+        if isinstance(turn, dict) and turn.get("interrupted_by_user") and not turn.get("pending_reply"):
+            turns.pop(pane, None)
+            data.get(_FOLLOWING_MAP, {}).pop(pane, None)
+            retired = True
+
+    tg_sessions._with_lock(change)
+    return retired
 
 
 def poll_closed_pane(pane, session, topic, *, send):
@@ -514,12 +948,15 @@ def poll_closed_pane(pane, session, topic, *, send):
         return
     for watch in data.get(_CONTINUATIONS, {}).get(pane, []):
         _pump_continuation(pane, session, topic, watch["conversation"], True, watch, send)
+    mirror = data.get(_MIRROR_MAP, {}).get(pane)
+    if mirror and mirror.get("session") == session and mirror.get("topic") == topic:
+        _pump_terminal_mirror(pane, session, topic, mirror.get("conversation", ""), True, send)
     turn = data.get(_TURN_MAP, {}).get(pane)
     if turn and turn["session"] == session and turn.get("pending_reply"):
         _send_final(pane, session, topic, turn, send)
 
 
-def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True):
+def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True, read_terminal_error=None):
     """Advance one turn, without ever replaying a claimed terminal submission."""
     data = tg_sessions._load()
     state = data.get("pane_to_startup", {}).get(pane, {})
@@ -536,13 +973,17 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
         status.get("agent_state") == "reviewing" and status.get("tool_confirmation_pending") is False
     )
     if (native_accepts_input(status) and data.get("pane_to_pending", {}).get(pane)
-            and (not turn or not idle or turn.get("input_notice_sent"))):
+            and (not turn or not idle or turn.get("input_notice_sent") or turn.get("confirmed_idle_stale"))):
         _submit_next(pane, session, topic, conversation, not idle, can_submit, submit)
         if turn:
             data = tg_sessions._load()
             turn = data.get(_TURN_MAP, {}).get(pane)
     for watch in data.get(_CONTINUATIONS, {}).get(pane, []):
-        _pump_continuation(pane, session, topic, conversation, ready_for_reply, watch, send)
+        _pump_continuation(
+            pane, session, topic, conversation, ready_for_reply, watch, send,
+            read_terminal_error=read_terminal_error,
+        )
+    _pump_terminal_mirror(pane, session, topic, conversation, ready_for_reply, send)
     if not turn:
         return
     if turn["session"] != session:
@@ -571,15 +1012,38 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
     result = _read_turn(expected, turn, following) if expected else NativeResponse()
     settled = idle or result.closed
     terminal = settled or status.get("agent_state") == "error"
+    if turn.get("interrupted_by_user"):
+        if (ready_for_reply or result.closed) and result.answer:
+            pending_reply = {
+                "answer": result.answer, "group": list(result.group), "closed": result.closed,
+                "input_hash": result.input_hash, "input_start": result.input_start,
+                "answer_step": result.answer_step,
+                "input_step": result.input_step,
+                "input_offset": list(result.input_offset) if result.input_offset else None,
+            }
+            if _update(pane, session, topic, turn, pending_reply=pending_reply, reply_topic=topic):
+                _send_final(pane, session, topic, turn, send)
+            return
+        if terminal or result.terminal_status == "CANCELED":
+            _update(pane, session, topic, turn, observation=result)
+            return
+        return
     if not error and terminal and result.terminal_status == "CANCELED":
         error = "⚠️ Antigravity отменил этот запрос."
-    elif not error and terminal and result.terminal_status == "FAILED":
-        error = "⚠️ Antigravity завершил этот запрос с ошибкой. Подробности в терминале."
+    elif not error and terminal and result.terminal_status in ("FAILED", "ERROR"):
+        tui_err = read_terminal_error(message_id) if read_terminal_error is not None else ""
+        error = _format_agy_error(result, tui_err)
     elif not error and result.closed and not result.answer:
         error = "⚠️ Antigravity перешёл к следующему запросу без отдельного ответа на это сообщение."
-    elif (not error and status.get("agent_state") == "error"
+    elif not error and status.get("agent_state") == "authenticating":
+        error = "🔴 Antigravity требует вход в Google. Авторизуйся в терминале Mac и повтори запрос."
+    elif (not error and (idle or status.get("agent_state") == "error")
           and not (result.group or turn.get("input_confirmed"))):
-        error = "⚠️ Antigravity сообщил об ошибке. Проверь запрос в терминале."
+        terminal_error = read_terminal_error(message_id) if read_terminal_error is not None else ""
+        if terminal_error:
+            error = terminal_error
+        elif status.get("agent_state") == "error":
+            error = "⚠️ Antigravity сообщил об ошибке. Проверь запрос в терминале."
     if (ready_for_reply or result.closed) and result.answer and not error:
         # Keep the exact answer and its native group until Telegram acknowledges
         # every chunk, even if the CLI has since switched to a different chat.
@@ -595,25 +1059,58 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True)
         return
     if not error:
         if result.group or turn.get("input_confirmed"):
+            updates = {}
             if not turn.get("input_confirmed"):
-                _update(pane, session, topic, turn, input_confirmed=True, unconfirmed_idle_since=None, input_notice_sent=False)
-            return
-        # A late transcript can still confirm this message. Only an observed
-        # later input in the same native FIFO can show that it was skipped.
-        if turn.get("input_notice_sent"):
-            if expected and following and _read_turn(expected, following[0], []).group:
-                error = "⚠️ Gemini принял следующее сообщение. В журнале CLI нет записи о получении этого."
+                updates.update(input_confirmed=True, unconfirmed_idle_since=None, input_notice_sent=False)
+            db_path = BRAIN_DIR.parent / "conversation_summaries.db"
+            quiet_idle = (
+                (idle or status.get("agent_state") == "error")
+                and not status.get("task_count")
+                and not status.get("running_subagents")
+                and not tg_agy_status.has_active_subagents_in_db(expected or conversation, db_path=db_path)
+            )
+            if not quiet_idle:
+                if turn.get("confirmed_idle_since") is not None or turn.get("confirmed_idle_stale"):
+                    updates.update(confirmed_idle_since=None, confirmed_idle_stale=False)
+                if updates:
+                    _update(pane, session, topic, turn, **updates)
+                return
+            since = turn.get("confirmed_idle_since")
+            if since is None:
+                updates["confirmed_idle_since"] = time.time()
+                _update(pane, session, topic, turn, **updates)
+                return
+            if updates:
+                _update(pane, session, topic, turn, **updates)
+            if time.time() - since >= CONFIRMED_IDLE_ERROR_DELAY:
+                tui_err = read_terminal_error(message_id) if read_terminal_error is not None else ""
+                if tui_err:
+                    error = tui_err
+                elif not turn.get("confirmed_idle_stale"):
+                    _update(pane, session, topic, turn, confirmed_idle_stale=True)
+                    return
+                else:
+                    return
             else:
                 return
-        elif not idle:
-            if turn.get("unconfirmed_idle_since") is not None:
-                _update(pane, session, topic, turn, unconfirmed_idle_since=None)
-            return
-        elif turn.get("unconfirmed_idle_since") is None:
-            _update(pane, session, topic, turn, unconfirmed_idle_since=time.time())
-        elif time.time() - turn["unconfirmed_idle_since"] >= INPUT_NOTICE_DELAY:
-            notice = "Gemini ещё не подтвердил получение сообщения. Мост продолжает ждать. Можно проверить поле ввода в терминале."
-            if _reply(send, pane, topic, message_id, notice):
-                _update(pane, session, topic, turn, input_notice_sent=True)
+        else:
+            # A late transcript can still confirm this message. Only an observed
+            # later input in the same native FIFO can show that it was skipped.
+            if turn.get("input_notice_sent"):
+                if expected and following and _read_turn(expected, following[0], []).group:
+                    error = "⚠️ Gemini принял следующее сообщение. В журнале CLI нет записи о получении этого."
+                else:
+                    return
+            elif not idle:
+                if turn.get("unconfirmed_idle_since") is not None:
+                    _update(pane, session, topic, turn, unconfirmed_idle_since=None)
+                return
+            elif turn.get("unconfirmed_idle_since") is None:
+                _update(pane, session, topic, turn, unconfirmed_idle_since=time.time())
+            elif time.time() - turn["unconfirmed_idle_since"] >= INPUT_NOTICE_DELAY:
+                notice = "Gemini ещё не подтвердил получение сообщения. Мост продолжает ждать. Можно проверить поле ввода в терминале."
+                if _reply(send, pane, topic, message_id, notice):
+                    _update(pane, session, topic, turn, input_notice_sent=True)
     if error and _reply(send, pane, topic, message_id, error):
-        _update(pane, session, topic, turn, observation=result)
+        if _update(pane, session, topic, turn, observation=result):
+            tg_sessions.save_runtime_state(pane, "error", detail="delivery_error", error=error[:200])

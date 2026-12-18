@@ -75,6 +75,57 @@ def get(topic_id):
     return _load().get(str(topic_id))
 
 
+def all_records():
+    """Все сохранённые снимки сессий {topic_id_str: record}."""
+    return _load()
+
+
+def set_archived(topic_id, archived=True, *, topic_name=None):
+    """Помечает топик свёрнутым (💤 / 🔒) без удаления истории и session_id."""
+    key = str(topic_id)
+
+    def _do(data):
+        rec = data.get(key)
+        if not isinstance(rec, dict):
+            return False
+        changed = False
+        if archived:
+            if not rec.get("archived"):
+                rec["archived"] = True
+                rec["archived_at"] = time.time()
+                changed = True
+        else:
+            if "archived" in rec or "archived_at" in rec:
+                rec.pop("archived", None)
+                rec.pop("archived_at", None)
+                changed = True
+        if topic_name and rec.get("topic_name") != topic_name:
+            rec["topic_name"] = topic_name
+            changed = True
+        return changed
+
+    _with_lock(_do)
+
+
+def upsert_record(topic_id, **fields):
+    """Точечно обновляет поля записи снимка (например, при создании или переименовании)."""
+    key = str(topic_id)
+
+    def _do(data):
+        rec = dict(data.get(key) or {})
+        before = dict(rec)
+        for k, v in fields.items():
+            if v is not None:
+                rec[k] = v
+        if rec == before:
+            return False
+        rec.setdefault("updated_at", time.time())
+        data[key] = rec
+        return True
+
+    _with_lock(_do)
+
+
 def forget(topic_id):
     """Явное закрытие сессии пользователем: восстанавливать её не нужно."""
     def _do(data):

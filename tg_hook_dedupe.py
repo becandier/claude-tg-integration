@@ -15,8 +15,10 @@ def _turn_id(payload):
     return value if isinstance(value, str) and value else None
 
 
-def claim(payload, marker_dir=MARKER_DIR):
+def claim(payload, marker_dir=None):
     """Claim a turn atomically; return marker path, None for duplicate, or '' if unkeyed."""
+    if marker_dir is None:
+        marker_dir = MARKER_DIR
     turn_id = _turn_id(payload)
     if turn_id is None:
         return ""

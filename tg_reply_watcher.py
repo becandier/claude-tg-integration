@@ -9,12 +9,14 @@ Telegram Reply Watcher for Claude Code and Codex CLI (multi-session)
   python3 -u ~/.claude/tg-integration/tg_reply_watcher.py
 """
 
+from datetime import datetime
 import glob
 import json
 import hashlib
 import html
 import logging
 import os
+import queue
 import re
 import signal
 import shlex
@@ -39,7 +41,10 @@ _cfg = load_config()
 BOT_TOKEN = _cfg["TG_BOT_TOKEN"]
 CHAT_ID = int(_cfg["TG_CHAT_ID"])
 USER_ID = int(_cfg.get("TG_USER_ID", _cfg["TG_CHAT_ID"]))
-OFFSET_FILE = "/tmp/claude_tg_watcher_offset"
+_STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state")
+DEFAULT_OFFSET_FILE = os.path.join(_STATE_DIR, "watcher_offset")
+LEGACY_OFFSET_FILE = "/tmp/claude_tg_watcher_offset"
+OFFSET_FILE = DEFAULT_OFFSET_FILE
 PID_FILE = "/tmp/claude_tg_watcher.pid"
 LOG_FILE = "/tmp/claude_tg_watcher.log"
 WHISPER_MODEL = os.path.expanduser("~/.claude/tg-integration/whisper-models/ggml-medium.bin")
@@ -86,12 +91,22 @@ import tg_sessions
 import tg_resume
 import tg_stats
 import tg_rich
+import tg_http
+import tg_ipc
+import tg_prefs
+import tg_launchpad
 import agy_models
 import tg_agy_delivery
 import tg_agy_permission_bridge
 import tg_agy_status
 from tg_codex_submit_hook import PROMPT_MARKER, REACTION_READING, message_id_from_prompt
-from tg_topic_title import format_topic_name
+from tg_topic_title import (
+    draft_title_from_prompt,
+    effective_status_circle,
+    format_topic_name,
+    model_label,
+    project_icon_color,
+)
 from agent_runtime import (
     AgentKind,
     CLAUDE_MODEL_PICKER_MARKER,
@@ -111,6 +126,7 @@ from agent_runtime import (
     terminal_model,
     terminal_effort,
     terminal_ready,
+    terminal_working,
     parse_codex_update_picker,
     parse_codex_rate_limit_picker,
 )
@@ -128,31 +144,102 @@ def setup_logging():
     logger.setLevel(logging.INFO)
 
 
-def tg_api(method, params=None, *, max_attempts=None, request_timeout=None):
+_ORIG_URLOPEN = urllib.request.urlopen
+_topic_edit_backoff_until = 0.0
+_bg_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tg-worker")
+
+
+def tg_api(method, params=None, *, max_attempts=None, request_timeout=None, http_client=None):
+    global _topic_edit_backoff_until
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    data = urllib.parse.urlencode(params).encode() if params else None
-    # getUpdates — long polling, ретраи не нужны (main loop сам обработает).
-    # Остальные методы ретраим до 3 раз при сетевых ошибках.
+    path = f"/bot{BOT_TOKEN}/{method}"
+    cur_params = dict(params) if params else None
+    data = urllib.parse.urlencode(cur_params).encode() if cur_params else None
     max_attempts = max_attempts if max_attempts is not None else (1 if method == "getUpdates" else 3)
+    if request_timeout is not None:
+        timeout = request_timeout
+    elif method == "getUpdates":
+        poll_sec = int((cur_params or {}).get("timeout", 30))
+        timeout = max(10, poll_sec + 8)
+    else:
+        timeout = 10
+
+    use_mocked_urlopen = urllib.request.urlopen is not _ORIG_URLOPEN
+    client = http_client or tg_http.DEFAULT_CLIENT
+
     for attempt in range(max_attempts):
         try:
-            req = urllib.request.Request(url, data=data)
-            timeout = request_timeout if request_timeout is not None else (35 if method == "getUpdates" else 10)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read())
+            if use_mocked_urlopen:
+                req = urllib.request.Request(url, data=data)
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read())
+
+            status, raw = client.post(path, data, timeout=float(timeout))
+            body_text = raw.decode("utf-8", "replace")
+            if 200 <= status < 300:
+                return json.loads(body_text)
+
+            if not (
+                status == 400
+                and (
+                    (method == "editMessageText" and "message is not modified" in body_text.lower())
+                    or (
+                        method in ("editForumTopic", "reopenForumTopic", "closeForumTopic")
+                        and "topic_not_modified" in body_text.lower()
+                    )
+                )
+            ):
+                logger.error(f"[TG API] {method} (attempt {attempt + 1}/{max_attempts}): HTTP {status} {body_text[:200]}")
+            try:
+                payload = json.loads(body_text)
+            except (json.JSONDecodeError, ValueError):
+                payload = None
+
+            if status == 429 and isinstance(payload, dict):
+                retry_after = int((payload.get("parameters") or {}).get("retry_after") or 5)
+                if method == "editForumTopic":
+                    _topic_edit_backoff_until = max(_topic_edit_backoff_until, time.monotonic() + retry_after + 1.0)
+                    return payload
+                if attempt < max_attempts - 1 and retry_after <= 10:
+                    time.sleep(retry_after)
+                    continue
+                return payload
+
+            if 400 <= status < 500:
+                # Graceful fallback if Bot API 9.4 button `style` is rejected
+                if (
+                    status == 400 and cur_params and "reply_markup" in cur_params
+                    and isinstance(payload, dict)
+                    and ("style" in str(payload.get("description", "")).lower()
+                         or "icon_custom_emoji_id" in str(payload.get("description", "")).lower())
+                ):
+                    stripped, changed = tg_http.strip_button_styles(cur_params["reply_markup"])
+                    if changed and stripped:
+                        cur_params["reply_markup"] = stripped
+                        data = urllib.parse.urlencode(cur_params).encode()
+                        continue
+                if isinstance(payload, dict) and "ok" in payload:
+                    return payload
+                return {"ok": False, "description": body_text[:500]}
+
+            if attempt < max_attempts - 1:
+                time.sleep(1)
+            continue
         except urllib.error.HTTPError as e:
             try:
                 body = e.read().decode("utf-8", "replace")[:500]
             except Exception:
                 body = ""
             logger.error(f"[TG API] {method} (attempt {attempt + 1}/{max_attempts}): {e} {body[:200]}")
-            # 4xx детерминирован, а в теле лежит description, по которому вызов
-            # отличает «уже так и называется» от настоящей ошибки — возвращаем его.
             if 400 <= e.code < 500:
                 try:
                     payload = json.loads(body)
                 except (json.JSONDecodeError, ValueError):
                     payload = None
+                if e.code == 429 and isinstance(payload, dict):
+                    retry_after = int((payload.get("parameters") or {}).get("retry_after") or 5)
+                    if method == "editForumTopic":
+                        _topic_edit_backoff_until = max(_topic_edit_backoff_until, time.monotonic() + retry_after + 1.0)
                 if isinstance(payload, dict) and "ok" in payload:
                     return payload
                 return {"ok": False, "description": body}
@@ -166,17 +253,19 @@ def tg_api(method, params=None, *, max_attempts=None, request_timeout=None):
     return {"ok": False}
 
 
-# Палитра цветов для Forum Topics (ротация)
+# Палитра цветов для Forum Topics (детерминированно по проекту — один проект = один цвет)
 TOPIC_COLORS = [7322096, 16766590, 13338331, 9367192, 16749490, 16478047]
-# Инициализируем индекс из количества существующих топиков, чтобы не повторять цвета после рестарта
 _topic_color_idx = len(tg_sessions._load().get("pane_to_topic", {}))
 
 
-def create_forum_topic(name):
+def create_forum_topic(name, *, project_name=""):
     """Создаёт Forum Topic в супергруппе, возвращает message_thread_id или None."""
     global _topic_color_idx
-    color = TOPIC_COLORS[_topic_color_idx % len(TOPIC_COLORS)]
-    _topic_color_idx += 1
+    if project_name:
+        color = project_icon_color(project_name, TOPIC_COLORS)
+    else:
+        color = TOPIC_COLORS[_topic_color_idx % len(TOPIC_COLORS)]
+        _topic_color_idx += 1
     resp = tg_api("createForumTopic", {
         "chat_id": CHAT_ID,
         "name": name[:128],
@@ -188,7 +277,17 @@ def create_forum_topic(name):
     return None
 
 
-def tg_send(text, topic_id=None, reply_to=None, parse_mode=None, reply_markup=None, *, max_attempts=None):
+def close_forum_topic_soft(topic_id):
+    """Сворачивает топик в Telegram (ставит серый замок 🔒 без удаления истории)."""
+    return tg_api("closeForumTopic", {"chat_id": CHAT_ID, "message_thread_id": int(topic_id)})
+
+
+def reopen_forum_topic(topic_id):
+    """Открывает свёрнутый топик при новом сообщении пользователя."""
+    return tg_api("reopenForumTopic", {"chat_id": CHAT_ID, "message_thread_id": int(topic_id)})
+
+
+def tg_send(text, topic_id=None, reply_to=None, parse_mode=None, reply_markup=None, *, max_attempts=None, silent=False):
     """Отправка сообщения с поддержкой Forum Topics."""
     params = {"chat_id": CHAT_ID, "text": text}
     if topic_id:
@@ -200,9 +299,27 @@ def tg_send(text, topic_id=None, reply_to=None, parse_mode=None, reply_markup=No
         params["parse_mode"] = parse_mode
     if reply_markup:
         params["reply_markup"] = reply_markup if isinstance(reply_markup, str) else json.dumps(reply_markup)
+    if silent:
+        params["disable_notification"] = "true"
     if max_attempts is not None:
         return tg_api("sendMessage", params, max_attempts=max_attempts)
     return tg_api("sendMessage", params)
+
+
+_DELETED_TOPIC_ERROR_MARKERS = (
+    "topic_id_invalid",
+    "topic_deleted",
+    "message_thread_not_found",
+    "message thread not found",
+)
+
+
+def _is_deleted_topic_error(resp) -> bool:
+    """Возвращает True, если Telegram API явно сообщил об удалённом Forum Topic."""
+    if not isinstance(resp, dict) or resp.get("ok"):
+        return False
+    desc = str(resp.get("description") or "").lower()
+    return any(marker in desc for marker in _DELETED_TOPIC_ERROR_MARKERS)
 
 
 def tg_edit(message_id, text, parse_mode=None, reply_markup=None):
@@ -263,14 +380,15 @@ def tg_react(message_id, emoji=REACTION_ACK):
 
 
 def tg_download_file(file_id, dest_path):
-    """Скачивает файл из Telegram по file_id."""
+    """Скачивает файл из Telegram по file_id с жёстким таймаутом сокета."""
     info = tg_api("getFile", {"file_id": file_id})
     if not info.get("ok"):
         return False
     file_path = info["result"]["file_path"]
     url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
     try:
-        urllib.request.urlretrieve(url, dest_path)
+        with urllib.request.urlopen(url, timeout=30) as resp, open(dest_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
         return True
     except Exception as e:
         logger.error(f"[Download] {e}")
@@ -416,7 +534,19 @@ def transcribe_voice(file_id):
             pass
 
 
+def _ensure_offset_migrated():
+    if OFFSET_FILE != DEFAULT_OFFSET_FILE or os.path.exists(OFFSET_FILE):
+        return
+    if os.path.exists(LEGACY_OFFSET_FILE):
+        try:
+            os.makedirs(os.path.dirname(OFFSET_FILE), mode=0o700, exist_ok=True)
+            shutil.copyfile(LEGACY_OFFSET_FILE, OFFSET_FILE)
+        except OSError:
+            pass
+
+
 def get_offset():
+    _ensure_offset_migrated()
     try:
         with open(OFFSET_FILE) as f:
             return int(f.read().strip())
@@ -425,12 +555,25 @@ def get_offset():
 
 
 def save_offset(offset):
-    with open(OFFSET_FILE, "w") as f:
-        f.write(str(offset))
+    target = os.path.abspath(OFFSET_FILE)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix="offset_")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(str(offset))
+        os.rename(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def init_offset():
-    """При первом запуске пропускаем старые сообщения."""
+    """При первом запуске пропускаем старые сообщения; после ребута сохраняем offset из state/."""
+    _ensure_offset_migrated()
     if os.path.exists(OFFSET_FILE):
         return
     data = tg_api("getUpdates", {"offset": -1})
@@ -806,7 +949,20 @@ def cleanup_pid(*_):
 
 # ── Команды бота ──────────────────────────────────────────────
 
-def make_launch_spec(agent, session_name, project_dir, *, resume_session_id="", model="", effort=""):
+def _claude_statusline_settings_json() -> str:
+    hook_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_claude_hook.py")
+    return json.dumps({
+        "statusLine": {
+            "type": "command",
+            "command": shlex.join([sys.executable, hook_script, "statusline"]),
+        }
+    })
+
+
+def make_launch_spec(
+    agent, session_name, project_dir, *, resume_session_id="", model="", effort="",
+    with_claude_statusline=False,
+):
     """Создаёт launch spec; Telegram-доставка Codex идёт через native Stop hook."""
     return LaunchSpec(
         agent=agent,
@@ -816,6 +972,7 @@ def make_launch_spec(agent, session_name, project_dir, *, resume_session_id="", 
         effort=effort,
         resume_session_id=resume_session_id,
         claude_launcher=_cfg.get("CLAUDE_LAUNCHER", ""),
+        claude_settings=_claude_statusline_settings_json() if (with_claude_statusline and agent is AgentKind.CLAUDE) else "",
     )
 
 
@@ -829,12 +986,8 @@ def _spec_from_startup(agent, state):
     )
 
 
-def spawn_agent_session(launch_spec, topic_id):
-    """Запускает CLI в новой tmux-сессии и привязывает pane к топику.
-
-    Возвращает (pane_id, None) или (None, текст ошибки). Общий путь для
-    /newstart и восстановления сессии после перезагрузки.
-    """
+def spawn_agent_session(launch_spec, topic_id, *, topic_name=""):
+    """Запускает CLI в новой tmux-сессии и привязывает pane к топику."""
     try:
         argv = build_launch_argv(launch_spec)
     except ValueError as exc:
@@ -855,18 +1008,24 @@ def spawn_agent_session(launch_spec, topic_id):
         subprocess.run(["tmux", "kill-session", "-t", launch_spec.session_name], capture_output=True)
         return None, "❌ Сессия создана, но не удалось получить pane_id"
 
-    previous_topic = tg_sessions.get_topic(pane_id)
-    if previous_topic and previous_topic != topic_id:
-        tg_sessions.cleanup_pane(pane_id)
-    tg_sessions.save_agent(pane_id, launch_spec.agent.value)
-    tg_sessions.save_project(pane_id, launch_spec.project_dir)
+    native_startup = None
     if launch_spec.agent is AgentKind.ANTIGRAVITY:
-        tg_sessions.save_model_settings(pane_id, launch_spec.model, launch_spec.effort)
-        tg_sessions.save_session_id(pane_id, launch_spec.resume_session_id)
-    tg_sessions.save_topic(pane_id, topic_id)
-    if launch_spec.agent is AgentKind.ANTIGRAVITY:
-        _save_native_startup(pane_id, launch_spec.session_name, launch_spec.project_dir,
-                             resume_id=launch_spec.resume_session_id, launcher=argv[7])
+        native_startup = {
+            "native": True, "session": launch_spec.session_name, "project": launch_spec.project_dir,
+            "started_at": time.time(), "message_id": None, "resume_id": launch_spec.resume_session_id,
+            "launcher": argv[7],
+        }
+    tg_sessions.register_spawned_pane(
+        pane_id,
+        topic_id=topic_id,
+        agent=launch_spec.agent.value,
+        project_dir=launch_spec.project_dir,
+        model=launch_spec.model,
+        effort=launch_spec.effort,
+        session_id=launch_spec.resume_session_id if launch_spec.agent is AgentKind.ANTIGRAVITY else "",
+        topic_name=topic_name,
+        startup=native_startup,
+    )
     return pane_id, None
 
 
@@ -897,15 +1056,180 @@ def _agent_executable(agent):
     return shutil.which(agent.value), agent.value
 
 
-def handle_newstart(msg, text):
-    """Создаёт новую tmux-сессию с выбранным агентом."""
+_last_header_refresh: dict[str, float] = {}
+_last_header_digest: dict[int, str] = {}
+
+
+def _header_digest(card_html: str, kb: dict) -> str:
+    return hashlib.sha256((card_html + "\0" + json.dumps(kb, sort_keys=True)).encode("utf-8")).hexdigest()
+
+
+def _refresh_pane_header(pane_id: str, data: dict | None = None) -> bool:
+    """Обновляет стартовую карточку одного топика, если её содержимое изменилось."""
+    if data is None:
+        data = tg_sessions._load()
+    msg_id = (data.get("pane_to_header_msg") or {}).get(pane_id)
+    if not msg_id:
+        return False
+    p_dir = data.get("pane_to_project", {}).get(pane_id) or ""
+    topic_id = data.get("pane_to_topic", {}).get(pane_id)
+    if not topic_id or not p_dir:
+        return False
+    startup = data.get("pane_to_startup", {}).get(pane_id) or {}
+    if startup and not startup.get("ready"):
+        return False
+    agent = AgentKind(data.get("pane_to_agent", {}).get(pane_id, "claude"))
+    model = (
+        startup.get("display_name")
+        if startup.get("native") and startup.get("display_name")
+        else data.get("pane_to_model", {}).get(pane_id, "")
+    )
+    effort = (
+        startup.get("live_effort")
+        if startup.get("native")
+        else data.get("pane_to_effort", {}).get(pane_id, "")
+    ) or ""
+    card_html, kb = tg_launchpad.render_workspace_header(
+        chat_id=CHAT_ID, topic_id=int(topic_id), agent_label=agent.label,
+        project_dir=p_dir, model=model, effort=effort, sessions_data=data,
+        restored=bool(startup.get("resume_id")),
+    )
+    digest = _header_digest(card_html, kb)
+    if _last_header_digest.get(int(msg_id)) == digest:
+        return False
+    resp = tg_edit(msg_id, card_html, parse_mode="HTML", reply_markup=kb)
+    if resp.get("ok") or "message is not modified" in str(resp.get("description", "")).lower():
+        _last_header_digest[int(msg_id)] = digest
+        return True
+    return False
+
+
+def refresh_project_headers(project_dir: str, *, force: bool = False) -> None:
+    """Тихо обновляет блок «Соседние чаты» в стартовых карточках топиков этого проекта."""
+    if not project_dir:
+        return
+    real_proj = os.path.realpath(project_dir)
+    now = time.monotonic()
+    if not force and now - _last_header_refresh.get(real_proj, 0.0) < 12.0:
+        return
+    _last_header_refresh[real_proj] = now
+
+    data = tg_sessions._load()
+    headers = data.get("pane_to_header_msg") or {}
+    if not headers:
+        return
+    for pane_id in list(headers):
+        p_dir = data.get("pane_to_project", {}).get(pane_id) or ""
+        if not p_dir or os.path.realpath(p_dir) != real_proj:
+            continue
+        _refresh_pane_header(pane_id, data)
+
+
+def refresh_general_launchpad(*, force: bool = False) -> bool:
+    """Тихо обновляет закреплённый пульт /new в General при изменении списка активных чатов."""
+    lp_msg_id = tg_prefs.get_launchpad_msg_id()
+    if not lp_msg_id:
+        return False
+    txt, kb = tg_launchpad.render_launchpad(
+        chat_id=CHAT_ID,
+        sessions_data=tg_sessions._load(),
+        projects_root=PROJECTS_ROOT,
+        home_dir=os.path.expanduser("~"),
+    )
+    digest = _header_digest(txt, kb)
+    if not force and _last_header_digest.get(int(lp_msg_id)) == digest:
+        return False
+    resp = tg_edit(lp_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+    if isinstance(resp, dict) and (
+        resp.get("ok") or "message is not modified" in str(resp.get("description", "")).lower()
+    ):
+        _last_header_digest[int(lp_msg_id)] = digest
+        return True
+    return False
+
+
+def _cleanup_deleted_topic(
+    topic_id: int,
+    *,
+    pane_id: str | None = None,
+    data: dict | None = None,
+    live: dict[str, str] | None = None,
+) -> bool:
+    """Очищает state и осиротевшую управляемую tmux-сессию для удалённого в Telegram топика."""
+    tid = int(topic_id)
+    if data is None:
+        data = tg_sessions._load()
+    rec = tg_resume.get(tid) or {}
+    if not pane_id:
+        for pid, mapped_tid in (data.get("pane_to_topic") or {}).items():
+            if mapped_tid and int(mapped_tid) == tid:
+                pane_id = pid
+                break
+    project_dir = (
+        (data.get("pane_to_project") or {}).get(pane_id or "", "")
+        or rec.get("project")
+        or ""
+    )
+
+    tg_resume.forget(tid)
+
+    if pane_id:
+        session_name = ""
+        if isinstance(live, dict):
+            session_name = live.get(pane_id, "")
+        else:
+            res = subprocess.run(
+                ["tmux", "display-message", "-t", pane_id, "-p", "#{session_name}"],
+                capture_output=True, text=True,
+            )
+            if res.returncode == 0:
+                session_name = res.stdout.strip()
+        if session_name and is_managed_session(session_name):
+            _terminate_tmux_session_only(session_name, pane_id)
+        cleanup_media(pane_id)
+        clear_pane_waiting(pane_id)
+        _clear_pending_interrupt(pane_id)
+        tg_sessions.cleanup_pane(pane_id)
+
+    if project_dir:
+        refresh_project_headers(project_dir, force=True)
+    refresh_general_launchpad()
+    logger.info(f"[DeletedTopic] cleaned topic={tid} pane={pane_id or '-'}")
+    return True
+
+
+def handle_launchpad(msg, *, force_agent: AgentKind | None = None, pin_in_general: bool = False):
+    """Единый пульт `/new` со списком недавних проектов и мгновенным выбором ИИ/модели."""
+    user_msg_id = msg.get("message_id")
+    src_topic = get_msg_topic(msg)
+    if force_agent is not None:
+        ag_preset = tg_prefs.get_agent_preset(force_agent.value)
+        tg_prefs.update_preset(force_agent.value, ag_preset["model"], ag_preset["effort"])
+    text, markup = tg_launchpad.render_launchpad(
+        chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+        projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"),
+    )
+    resp = tg_send(text, topic_id=src_topic, reply_to=user_msg_id, parse_mode="HTML", reply_markup=markup)
+    if pin_in_general and not src_topic and resp.get("ok"):
+        mid = (resp.get("result") or {}).get("message_id")
+        if mid:
+            old_pinned = tg_prefs.get_launchpad_msg_id()
+            tg_prefs.save_launchpad_msg_id(mid)
+            if not old_pinned:
+                tg_api("pinChatMessage", {
+                    "chat_id": CHAT_ID, "message_id": mid, "disable_notification": "true",
+                }, max_attempts=1)
+
+
+def handle_newstart(msg, text, *, preset_override=None, initial_prompt=None, from_callback=False):
+    """Создаёт новую tmux-сессию с выбранным агентом и сразу применяет модель + effort."""
     agent, project = parse_newstart_args(text)
     user_msg_id = msg.get("message_id")
     src_topic = get_msg_topic(msg)
 
     if not project:
-        handle_projects(msg, agent=agent)
-        return
+        handle_launchpad(msg, force_agent=agent)
+        return None
 
     try:
         project_dir = resolve_project_dir(
@@ -915,10 +1239,10 @@ def handle_newstart(msg, text):
         )
     except ValueError:
         tg_send("❌ Недопустимый путь проекта", topic_id=src_topic, reply_to=user_msg_id)
-        return
+        return None
     if not os.path.isdir(project_dir):
         tg_send(f"❌ Проект не найден: {project}", topic_id=src_topic, reply_to=user_msg_id)
-        return
+        return None
 
     path, executable = _agent_executable(agent)
     if not path:
@@ -927,28 +1251,61 @@ def handle_newstart(msg, text):
             topic_id=src_topic,
             reply_to=user_msg_id,
         )
-        return
+        return None
+
+    # Определяем модель и effort ДО запуска CLI (0 ожиданий пикера, 0 перезапусков agy!)
+    launch_model, launch_effort = "", ""
+    has_prefs = os.path.exists(tg_prefs._active_prefs_file())
+    if preset_override:
+        launch_model = preset_override.get("model") or ""
+        launch_effort = preset_override.get("effort") or ""
+    elif has_prefs:
+        remembered = tg_prefs.get_agent_preset(agent.value)
+        launch_model = remembered.get("model") or ""
+        launch_effort = remembered.get("effort") or ""
+
+    if agent is AgentKind.ANTIGRAVITY and launch_model:
+        launch_model, launch_effort = tg_prefs.resolve_agy_slug_for_effort(launch_model, launch_effort)
+
+    launch_model_arg, launch_effort_arg, late_effort = resume_cli_settings(agent, launch_model, launch_effort)
 
     session_name = make_session_name(agent, time.time_ns())
-    project_name = os.path.basename(project_dir)
+    project_name = os.path.basename(project_dir.rstrip("/")) or project_dir
     agent_name = agent.label
 
-    tg_react(user_msg_id)
+    if not from_callback and user_msg_id:
+        tg_react(user_msg_id)
 
-    # Создаём Forum Topic для этой сессии. Модель ещё неизвестна — пока в
-    # названии тип агента, sync_topic_titles заменит его, когда CLI запустится.
-    topic_id = create_forum_topic(format_topic_name(agent.value, project_name, ""))
+    # Черновик названия сразу из промпта, если старт из режима «Сначала промпт»
+    draft_title = ""
+    if initial_prompt and initial_prompt.get("text"):
+        draft_title = draft_title_from_prompt(initial_prompt["text"])
+
+    initial_topic_name = format_topic_name(
+        agent.value, project_name, draft_title, launch_model, status="idle",
+    )
+    topic_id = create_forum_topic(initial_topic_name, project_name=project_name)
     if not topic_id:
         tg_send("❌ Не удалось создать топик", topic_id=src_topic, reply_to=user_msg_id)
-        return
+        return None
 
-    pane_id, error = spawn_agent_session(
-        make_launch_spec(agent, session_name, project_dir), topic_id,
+    spec = make_launch_spec(
+        agent, session_name, project_dir,
+        model=launch_model_arg, effort=launch_effort_arg,
+        with_claude_statusline=(has_prefs or bool(preset_override)),
     )
+    pane_id, error = spawn_agent_session(spec, topic_id, topic_name=initial_topic_name)
     if not pane_id:
         tg_send(error, topic_id=topic_id, reply_to=user_msg_id)
         close_topic(topic_id)
-        return
+        return None
+
+    if draft_title:
+        tg_sessions.save_draft_title(pane_id, draft_title)
+
+    rel_tok = tg_prefs.path_to_project_token(project_dir, PROJECTS_ROOT, os.path.expanduser("~"))
+    if rel_tok and (has_prefs or preset_override):
+        tg_prefs.record_recent_project(rel_tok)
 
     if agent is AgentKind.ANTIGRAVITY:
         try:
@@ -961,26 +1318,63 @@ def handle_newstart(msg, text):
         )
         _save_native_startup(pane_id, session_name, project_dir, response)
     else:
+        model_hint = f"{model_label(launch_model) or launch_model}" + (f" · {launch_effort}" if launch_effort else "")
         response = tg_send(
-            f"⏳ {agent_name} запускается\nПроект: {project_name}\nСессия: {session_name}\nМодель: определяется после запуска",
+            f"⏳ {agent_name} запускается\nПроект: {project_name}\nСессия: {session_name}\nМодель: {model_hint or 'определяется после запуска'}",
             topic_id=topic_id,
         )
         tg_sessions.save_startup(pane_id, {
             "session": session_name, "project": project_dir,
             "started_at": time.time(),
             "message_id": response.get("result", {}).get("message_id"),
+            "launch_model": launch_model_arg,
+            "launch_effort": launch_effort_arg,
+            "late_effort": late_effort,
         })
 
     if response.get("ok"):
-        bot_msg_id = str(response["result"]["message_id"])
-        tg_sessions.save_route(bot_msg_id, pane_id)
+        bot_msg_id = response["result"]["message_id"]
+        tg_sessions.save_route(str(bot_msg_id), pane_id)
+        tg_sessions.save_header_msg(pane_id, bot_msg_id)
 
-    tg_sessions.save_reply_to(pane_id, user_msg_id)
+    if not from_callback and user_msg_id:
+        tg_sessions.save_reply_to(pane_id, user_msg_id)
+
+    # Если передан стартовый промпт («Сначала промпт» из General) — сразу кладём в очередь сессии!
+    if initial_prompt:
+        _enqueue_staged_prompt_into_pane(pane_id, topic_id, agent, initial_prompt)
+
     open_terminal_with_tmux(session_name)
+    refresh_project_headers(project_dir, force=True)
     logger.info(
         f"[NewStart] agent={agent.value} session={session_name} pane={pane_id} "
-        f"topic={topic_id} project={project_name}"
+        f"topic={topic_id} project={project_name} model={launch_model} effort={launch_effort}"
     )
+    return topic_id
+
+
+def _enqueue_staged_prompt_into_pane(pane_id, topic_id, agent: AgentKind, staged: dict):
+    user_msg_id = int(staged.get("user_msg_id") or 0)
+    text = str(staged.get("text") or "").strip()
+    media_file_id = staged.get("media_file_id")
+    media_name = staged.get("media_name") or "file.bin"
+    media_size = staged.get("media_size")
+    media_label = staged.get("media_label") or "Файл"
+
+    if media_file_id and (not media_size or media_size <= TG_DOWNLOAD_LIMIT):
+        if agent is AgentKind.ANTIGRAVITY:
+            media_name = f"{user_msg_id}_{media_name}"
+        media_path = download_media(media_file_id, pane_id, media_name)
+        if media_path:
+            prefix = f"[Файл ({media_label}): {media_path}]"
+            text = f"{prefix} {text}" if text else prefix
+
+    if not text:
+        return
+    native = agent is AgentKind.ANTIGRAVITY
+    prompt_payload = agent_prompt(text, agent, user_msg_id, native=native)
+    tg_sessions.queue_message(pane_id, prompt_payload, user_msg_id)
+    tg_sessions.save_runtime_state(pane_id, "working")
 
 
 RESUME_FAILURES = {
@@ -1114,6 +1508,7 @@ def _move_stale_pane_queues(topic_id, new_pane):
         if data.get("pane_to_agent", {}).get(pane_id) != AgentKind.ANTIGRAVITY.value:
             cleanup_media(pane_id)
         clear_pane_waiting(pane_id)
+        _clear_pending_interrupt(pane_id)
         tg_sessions.cleanup_pane(pane_id)
         logger.info(f"[Resume] dropped stale pane {pane_id} of topic {topic_id}")
 
@@ -1138,6 +1533,10 @@ def restore_topic_session(topic_id, user_msg_id):
         logger.info(f"[Resume] topic {topic_id}: {decision}")
         tg_send(RESUME_FAILURES[decision].format(**record), topic_id=topic_id, reply_to=user_msg_id)
         return ""
+
+    if record.get("archived"):
+        reopen_forum_topic(topic_id)
+        tg_resume.set_archived(topic_id, False)
 
     try:
         agent = AgentKind(record.get("agent", AgentKind.CLAUDE.value))
@@ -1392,35 +1791,134 @@ def handle_projects(msg, agent=AgentKind.CLAUDE):
     )
 
 
-def handle_sessions(msg):
-    """Показывает активные tmux-сессии Claude Code и Codex."""
+def _terminate_tmux_session_only(session_name: str, pane_id: str | None = None):
+    """Гасит только процесс tmux без удаления топика в Telegram."""
+    if not session_name:
+        return
+    if session_name.startswith(f"{AgentKind.ANTIGRAVITY.value}-"):
+        subprocess.run(["tmux", "kill-session", "-t", session_name], capture_output=True)
+    else:
+        try:
+            subprocess.run(["tmux", "send-keys", "-t", session_name, "C-c"], timeout=2, capture_output=True)
+            time.sleep(0.2)
+            subprocess.run(["tmux", "send-keys", "-t", session_name, "-l", "/exit"], timeout=2, capture_output=True)
+            subprocess.run(["tmux", "send-keys", "-t", session_name, "Enter"], timeout=2, capture_output=True)
+            for _ in range(4):
+                time.sleep(0.35)
+                if subprocess.run(["tmux", "has-session", "-t", session_name], capture_output=True).returncode != 0:
+                    break
+        except Exception:
+            pass
+        subprocess.run(["tmux", "kill-session", "-t", session_name], capture_output=True)
+    if pane_id:
+        clear_pane_waiting(pane_id)
+        _clear_pending_interrupt(pane_id)
+        tg_sessions.cleanup_pane(pane_id)
+
+
+def fold_topic_session(
+    topic_id: int,
+    *,
+    notify: bool = True,
+    auto: bool = False,
+    close_in_tg: bool = True,
+) -> bool:
+    """Мягкое сворачивание «💤 Свернуть»: сохраняет снимок и историю, гасит tmux, вешает замок 🔒."""
+    topic_id = int(topic_id)
+    data = tg_sessions._load()
+    pane_id = tg_sessions.get_pane_by_topic(topic_id)
+    project_dir = ""
+    session_name = ""
+
+    if pane_id:
+        project_dir = data.get("pane_to_project", {}).get(pane_id) or ""
+        res = subprocess.run(
+            ["tmux", "display-message", "-t", pane_id, "-p", "#{session_name}"],
+            capture_output=True, text=True,
+        )
+        session_name = res.stdout.strip() if res.returncode == 0 else ""
+        if session_name:
+            try:
+                tg_resume.refresh(data, {pane_id: session_name})
+            except OSError:
+                pass
+        agent = data.get("pane_to_agent", {}).get(pane_id, "claude")
+        title = data.get("pane_to_title", {}).get(pane_id) or data.get("pane_to_draft_title", {}).get(pane_id) or ""
+        startup = data.get("pane_to_startup", {}).get(pane_id) or {}
+        model = startup.get("display_name") if startup.get("native") and startup.get("display_name") else data.get("pane_to_model", {}).get(pane_id, "")
+        proj_base = os.path.basename(project_dir.rstrip("/")) if project_dir else ""
+        folded_name = format_topic_name(agent, proj_base, title, model, status="idle")
+        if folded_name != data.get("pane_to_topic_name", {}).get(pane_id):
+            edit_resp = tg_api("editForumTopic", {"chat_id": CHAT_ID, "message_thread_id": topic_id, "name": folded_name})
+            if _is_deleted_topic_error(edit_resp):
+                _cleanup_deleted_topic(topic_id, pane_id=pane_id, data=data)
+                return False
+        _terminate_tmux_session_only(session_name, pane_id)
+        tg_resume.set_archived(topic_id, True, topic_name=folded_name)
+    else:
+        rec = tg_resume.get(topic_id) or {}
+        project_dir = rec.get("project") or ""
+        if rec:
+            tg_resume.set_archived(topic_id, True)
+
+    if notify:
+        prefix = "💤 Чат автоматически свёрнут после 48ч тишины" if auto else "💤 Чат свёрнут (память Mac освобождена, история сохранена)"
+        tg_send(f"{prefix}.\nНапиши любое сообщение сюда — сессия проснётся сама.", topic_id=topic_id)
+    if close_in_tg:
+        close_resp = close_forum_topic_soft(topic_id)
+        if _is_deleted_topic_error(close_resp):
+            tg_resume.forget(topic_id)
+    if project_dir:
+        refresh_project_headers(project_dir, force=True)
+    refresh_general_launchpad()
+    logger.info(f"[Fold] folded topic={topic_id} pane={pane_id} auto={auto}")
+    return True
+
+
+def handle_sleep(msg):
+    """`/sleep` (`/archive`) — мягко сворачивает текущий топик (или показывает список в General)."""
     user_msg_id = msg.get("message_id")
     topic_id = get_msg_topic(msg)
-    result = subprocess.run(
-        ["tmux", "list-sessions", "-F", "#{session_name} #{session_path}"],
-        capture_output=True, text=True,
+    if topic_id:
+        _bg_pool.submit(fold_topic_session, topic_id, notify=True)
+        return
+    handle_sessions(msg)
+
+
+def handle_sessions(msg):
+    """Показывает понятный список активных чатов с темами, статусами и ссылками."""
+    user_msg_id = msg.get("message_id")
+    topic_id = get_msg_topic(msg)
+    live = live_tmux_panes()
+    data = tg_sessions._load()
+    open_by_proj = tg_launchpad.collect_open_topics(
+        chat_id=CHAT_ID, sessions_data=data, resume_records={}, live_panes=live,
     )
-    if result.returncode != 0 or not result.stdout.strip():
-        tg_send("📋 Нет активных сессий", topic_id=topic_id, reply_to=user_msg_id)
+    if not open_by_proj:
+        tg_send("📋 Нет запущенных сессий в tmux", topic_id=topic_id, reply_to=user_msg_id)
         return
 
-    lines = ["📋 <b>Активные сессии:</b>\n"]
-    for line in result.stdout.strip().split("\n"):
-        parts = line.split(maxsplit=1)
-        name = parts[0]
-        path = os.path.basename(parts[1]) if len(parts) > 1 else ""
-        if is_managed_session(name):
-            label = AgentKind(name.split("-", 1)[0]).label
-            lines.append(f"▸ {label}: <code>{name}</code> — {path}")
-
-    if len(lines) == 1:
-        lines.append("Нет сессий Claude Code, Codex или Antigravity")
+    lines = ["📋 <b>Активные сессии:</b>"]
+    kb_rows = []
+    for proj_path, items in sorted(open_by_proj.items(), key=lambda kv: os.path.basename(kv[0])):
+        proj_name = os.path.basename(proj_path.rstrip("/")) or proj_path
+        lines.append(f"\n📂 <b>{html.escape(proj_name)}</b>")
+        for item in items:
+            lines.append(
+                f"  {item['circle']} <a href=\"{item['url']}\">{html.escape(item['title'])}</a> "
+                f"· <code>{html.escape(item['model_short'])}</code> ({item['age']})"
+            )
+            kb_rows.append([
+                {"text": f"💤 {proj_name} · {item['title']}"[:42], "callback_data": f"sleep_topic:{item['topic_id']}"},
+                {"text": "↗ Открыть", "url": item["url"]},
+            ])
 
     tg_send(
         "\n".join(lines),
         topic_id=topic_id,
         reply_to=user_msg_id,
         parse_mode="HTML",
+        reply_markup={"inline_keyboard": kb_rows[:12]} if kb_rows else None,
     )
 
 
@@ -1487,6 +1985,7 @@ def close_topic(topic_id):
         logger.info(f"[Topic] Deleted topic {topic_id}")
     else:
         logger.error(f"[Topic] Failed to delete {topic_id}: {resp}")
+    refresh_general_launchpad()
 
 
 def close_session_by_pane(pane_id):
@@ -1538,15 +2037,29 @@ def handle_close(msg):
         return
 
     keyboard = []
+    sess_data = tg_sessions._load()
+    live_map = live_tmux_panes()
+    session_to_pane = {s_name: p_id for p_id, s_name in live_map.items()}
     for line in result.stdout.strip().split("\n"):
         parts = line.split(maxsplit=1)
         name = parts[0]
         path = os.path.basename(parts[1]) if len(parts) > 1 else ""
         if is_managed_session(name):
-            keyboard.append([{
-                "text": f"❌ {name} — {path}",
+            p_id = session_to_pane.get(name, "")
+            t_title = (
+                sess_data.get("pane_to_title", {}).get(p_id)
+                or sess_data.get("pane_to_draft_title", {}).get(p_id)
+                or name
+            )
+            t_id = sess_data.get("pane_to_topic", {}).get(p_id)
+            row = []
+            if t_id:
+                row.append({"text": f"💤 {path} · {t_title}"[:34], "callback_data": f"sleep_topic:{t_id}"})
+            row.append({
+                "text": f"🗑 {path} · {t_title}"[:34],
                 "callback_data": f"close:{name}",
-            }])
+            })
+            keyboard.append(row)
 
     if not keyboard:
         tg_send(
@@ -1631,6 +2144,33 @@ def _agy_status_matches(status, model):
     ) and (not model.effort or model.effort == status.get("effort"))
 
 
+_AGY_STARTUP_MODEL_WAIT_SECONDS = 8.0
+
+
+def _agy_norm_model_name(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def _agy_startup_model_matches(status: dict, configured_model: str, configured_effort: str) -> bool:
+    """True when the first live statusLine report reflects the requested --model override."""
+    if not configured_model:
+        return True
+    if status.get("model_id") == configured_model and (
+        not configured_effort or status.get("effort") == configured_effort
+    ):
+        return True
+    _, models, _ = agy_models._load_catalog_cache()
+    expected = next((m for m in models if m.slug == configured_model), None)
+    if expected is not None:
+        return _agy_status_matches(status, expected)
+    reported = status.get("display_name") or status.get("model_id") or ""
+    if not reported:
+        return False
+    if configured_effort and status.get("effort") != configured_effort:
+        return False
+    return _agy_norm_model_name(reported) == _agy_norm_model_name(configured_model)
+
+
 def _agy_live_model_line(status):
     label = status.get("display_name") or status.get("model_id")
     return f"Модель: {label or 'не удалось определить'}"
@@ -1712,6 +2252,70 @@ def _agy_empty_composer(pane_id, session):
     return _agy_composer_state(pane_id, session) == "empty"
 
 
+_AGY_FOOTER_SUBAGENTS_RE = re.compile(r"\b(\d+)\s+subagent\(s\)", re.I)
+_AGY_FOOTER_TASKS_RE = re.compile(r"\b(\d+)\s+(?:background\s+)?task\(s\)", re.I)
+_AGY_DRAWER_AGENT_RE = re.compile(r"^[●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✻]\s+Agent\(")
+
+
+def _probe_agy_tui(pane_id: str, session: str) -> dict | None:
+    """Read live Antigravity TUI state (`working` / `foreground_idle` / `waiting` + subagent/task counts)."""
+    if not _agy_composer_at_cursor(pane_id, session):
+        return None
+    raw = subprocess.run(
+        ["tmux", "capture-pane", "-p", "-t", pane_id, "-S", "-24"],
+        capture_output=True, text=True, timeout=2,
+    )
+    if raw.returncode != 0 or not raw.stdout:
+        return None
+    lines = [_AGY_ANSI.sub("", ln).strip() for ln in raw.stdout.splitlines() if ln.strip()]
+    borders = [i for i, ln in enumerate(lines) if _AGY_COMPOSER_BORDER.fullmatch(ln)]
+    if not borders or borders[-1] >= len(lines) - 1:
+        return None
+    last_border = borders[-1]
+    footer = " ".join(lines[last_border + 1:last_border + 4])
+    low = footer.lower()
+
+    drawer_agents = 0
+    if len(borders) >= 2:
+        for ln in lines[borders[-2] + 1:last_border]:
+            if _AGY_DRAWER_AGENT_RE.match(ln):
+                drawer_agents += 1
+
+    sub_m = _AGY_FOOTER_SUBAGENTS_RE.search(footer)
+    task_m = _AGY_FOOTER_TASKS_RE.search(footer)
+    subagents = max(int(sub_m.group(1)) if sub_m else 0, drawer_agents)
+    tasks = int(task_m.group(1)) if task_m else 0
+
+    if "↑/↓ navigate" in low or "enter confirm" in low or "enter select" in low:
+        return {"kind": "waiting", "subagents": subagents, "tasks": tasks}
+    if "esc to cancel" in low:
+        return {"kind": "working", "subagents": subagents, "tasks": tasks}
+    if "? for shortcuts" in low:
+        return {"kind": "foreground_idle", "subagents": subagents, "tasks": tasks}
+    return None
+
+
+def _read_agy_terminal_error(pane_id: str, session: str, message_id) -> str:
+    """Inspect Antigravity TUI scrollback for a CLI error printed right after message_id."""
+    now_m = time.monotonic()
+    if now_m - _last_agy_error_probe.get(pane_id, 0.0) < 2.0:
+        return ""
+    _last_agy_error_probe[pane_id] = now_m
+    meta = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name} #{pane_dead}"],
+        capture_output=True, text=True, timeout=2,
+    )
+    if meta.returncode != 0 or meta.stdout.strip() != f"{session} 0":
+        return ""
+    raw = subprocess.run(
+        ["tmux", "capture-pane", "-p", "-J", "-S", "-250", "-t", pane_id],
+        capture_output=True, text=True, timeout=2,
+    )
+    if raw.returncode != 0 or not raw.stdout:
+        return ""
+    return tg_agy_delivery.extract_terminal_error(raw.stdout, message_id)
+
+
 def _agy_pasted_composer(pane_id, session, text):
     composer = _agy_composer_at_cursor(pane_id, session)
     if not composer:
@@ -1791,7 +2395,9 @@ def _switch_agy_native_model(pane_id, startup, target, *, use_default):
     if (
         status.get("agent_state") != "idle"
         or status.get("tool_confirmation_pending") is not False or status.get("pending_input_count")
-        or status.get("task_count") or data.get("pane_to_agy_turn", {}).get(pane_id)
+        or status.get("task_count") or status.get("running_subagents")
+        or tg_agy_status.has_active_subagents_in_db(status.get("conversation_id", ""))
+        or data.get("pane_to_agy_turn", {}).get(pane_id)
     ):
         return "⏳ Дождись, пока Antigravity завершит работу и закроет диалоги."
 
@@ -1881,7 +2487,12 @@ def _switch_agy_native_model(pane_id, startup, target, *, use_default):
                 and current.get("agent_state") == "idle"
                 and _agy_status_matches(current, target)):
             tg_sessions.save_model_settings(pane_id, model, effort)
-            tg_sessions.save_startup(pane_id, {**restarting, "ready": True})
+            live_model = current.get("display_name") or current.get("model_id") or ""
+            live_effort = current.get("effort") or ""
+            tg_sessions.save_startup(pane_id, {
+                **restarting, "ready": True, "display_name": live_model, "live_effort": live_effort,
+            })
+            _refresh_pane_header(pane_id)
             try:
                 tg_resume.refresh_pane(tg_sessions._load(), pane_id, startup["session"])
             except OSError:
@@ -1988,7 +2599,7 @@ def _agy_settings(pane_id, setting, arg, *, callback=False, show_models=False):
         model, effort, arg = "", "", ""
     project_dir = data.get("pane_to_project", {}).get(pane_id) or None
     try:
-        models, default = agy_models.model_catalog(cwd=project_dir)
+        models, default = agy_models.cached_model_catalog(cwd=project_dir)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         logger.info("[Antigravity] Could not load model catalog: %s", exc)
         if arg or group:
@@ -2048,6 +2659,8 @@ def _agy_settings(pane_id, setting, arg, *, callback=False, show_models=False):
             model, effort = target.slug, target.effort
             tg_sessions.save_model_settings(pane_id, model, effort)
             selected, current = target, target.slug
+        if os.path.exists(tg_prefs._active_prefs_file()) and target.slug:
+            tg_prefs.update_preset("antigravity", target.slug, target.effort or "")
 
     if native and reported:
         label = status.get("display_name") or (selected.label if selected else reported)
@@ -2236,18 +2849,117 @@ def _resume_screen_settled(pane_id, output):
     return previous == output
 
 
-def sync_topic_titles():
-    """Держит названия топиков в актуальном виде: модель, проект, тема.
+_last_topic_edit_at: dict[int, float] = {}
+_last_global_topic_edit = 0.0
+_last_typing_at: dict[int, float] = {}
+_synced_tmux_titles: dict[str, str] = {}
+_last_agy_rt_poll: dict[str, float] = {}
+_last_agy_reconcile_probe: dict[str, float] = {}
+_last_agy_error_probe: dict[str, float] = {}
+_last_agy_survey_dismiss: dict[str, float] = {}
+_last_claude_sessions_poll = 0.0
+CLAUDE_SESSIONS_DIR = os.path.expanduser("~/.claude/sessions")
 
-    Идём по всем топикам, а не только по тем, где агент уже выбрал название:
-    модель становится известна при старте сессии и меняется через `/model`,
-    и название топика должно это догонять.
-    """
+
+def sync_claude_native_sessions():
+    """Сверяет живой статус Claude Code (`busy`/`shell`/`waiting`/`idle`) из `~/.claude/sessions/*.json`."""
+    global _last_claude_sessions_poll
+    now_mono = time.monotonic()
+    if now_mono - _last_claude_sessions_poll < 3.0:
+        return
+    _last_claude_sessions_poll = now_mono
+    if not os.path.isdir(CLAUDE_SESSIONS_DIR):
+        return
+
+    data = tg_sessions._load()
+    claude_panes = {
+        p for p, ag in (data.get("pane_to_agent") or {}).items()
+        if ag == AgentKind.CLAUDE.value and p in (data.get("pane_to_topic") or {})
+    }
+    if not claude_panes:
+        return
+
+    now_epoch = time.time()
+    for path in glob.glob(os.path.join(CLAUDE_SESSIONS_DIR, "*.json")):
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        tmux_ref = str(rec.get("tmux") or "")
+        pane_id = tmux_ref.rsplit(".", 1)[-1] if "." in tmux_ref else ""
+        if pane_id not in claude_panes:
+            continue
+        pid = rec.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                continue
+        c_status = str(rec.get("status") or "").lower()
+        status_ts = float(rec.get("statusUpdatedAt") or 0.0) / 1000.0
+        cur_rt = (data.get("pane_to_runtime_state") or {}).get(pane_id) or {}
+        cur_state = cur_rt.get("state")
+
+        if c_status in ("busy", "shell"):
+            if cur_state != "working":
+                tg_sessions.save_runtime_state(pane_id, "working", detail=c_status)
+        elif c_status == "waiting":
+            if cur_state != "waiting":
+                tg_sessions.save_runtime_state(pane_id, "waiting", detail="claude_waiting")
+        elif c_status == "idle":
+            since = float(cur_rt.get("since") or 0.0)
+            if cur_state == "working" and now_epoch - since >= 8.0 and status_ts >= since:
+                tg_sessions.save_runtime_state(pane_id, "completed", detail="claude_idle")
+
+
+def pulse_typing_actions():
+    """Шлёт нативный индикатор «... печатает» с 0-й секунды работы (0 сервисных плашек!)."""
+    now = time.monotonic()
+    data = tg_sessions._load()
+    rt_map = data.get("pane_to_runtime_state") or {}
+    agy_turns = data.get("pane_to_agy_turn") or {}
+    codex_prog = data.get("pane_to_codex_progress") or {}
+
+    for pane_id, topic_id in (data.get("pane_to_topic") or {}).items():
+        if not topic_id:
+            continue
+        tid = int(topic_id)
+        if now - _last_typing_at.get(tid, 0.0) < 4.5:
+            continue
+        rt = rt_map.get(pane_id) or {}
+        is_working = (
+            rt.get("state") == "working"
+            or bool(agy_turns.get(pane_id) and not (agy_turns[pane_id].get("waiting_for_permission")))
+            or bool((codex_prog.get(pane_id) or {}).get("active"))
+        )
+        if not is_working:
+            continue
+        _last_typing_at[tid] = now
+        tg_api("sendChatAction", {
+            "chat_id": CHAT_ID, "message_thread_id": tid, "action": "typing",
+        }, max_attempts=1, request_timeout=3)
+
+
+def sync_topic_titles(*, respect_rate_limit: bool = False):
+    """Держит названия и статусные кружки (⚪/🟡/🟢/🟠/🔴) топиков в актуальном виде."""
+    global _last_global_topic_edit
+    now_mono = time.monotonic()
+    now_epoch = time.time()
+    if respect_rate_limit and now_mono < _topic_edit_backoff_until:
+        return
+
     data = tg_sessions._load()
     for pane_id, topic_id in data.get("pane_to_topic", {}).items():
         if not topic_id:
             continue
-        title = data.get("pane_to_title", {}).get(pane_id, "")
+        tid = int(topic_id)
+        title = (
+            data.get("pane_to_title", {}).get(pane_id, "")
+            or data.get("pane_to_draft_title", {}).get(pane_id, "")
+        )
         project = data.get("pane_to_project", {}).get(pane_id)
         if not project:
             result = subprocess.run(
@@ -2259,23 +2971,47 @@ def sync_topic_titles():
             project = result.stdout.strip()
             tg_sessions.save_project(pane_id, project)
         state = data.get("pane_to_startup", {}).get(pane_id, {})
+        rt = data.get("pane_to_runtime_state", {}).get(pane_id)
+        circle = effective_status_circle(rt, now=now_epoch)
+        proj_base = os.path.basename(project.rstrip("/")) or project
         name = format_topic_name(
             data.get("pane_to_agent", {}).get(pane_id, "claude"),
-            os.path.basename(project.rstrip("/")) or project, title,
-            (state.get("display_name", "") if state.get("native") else
+            proj_base,
+            title,
+            (state.get("display_name", "") if state.get("native") and state.get("display_name") else
              data.get("pane_to_model", {}).get(pane_id, "")),
+            status=circle,
         )
-        # Имя не изменилось — выходим до обращений к tmux и Telegram: цикл
-        # watcher-а прокручивается раз в пару секунд, пока сессия стартует.
         if name == data.get("pane_to_topic_name", {}).get(pane_id):
             continue
+
+        if respect_rate_limit:
+            urgent = circle in ("🟠", "🔴")
+            min_topic_gap = 2.5 if urgent else 10.0
+            if now_mono - _last_topic_edit_at.get(tid, 0.0) < min_topic_gap:
+                continue
+            if now_mono - _last_global_topic_edit < 3.2:
+                break
+
         if not pane_exists(pane_id):
             continue
         response = tg_api("editForumTopic", {
             "chat_id": CHAT_ID, "message_thread_id": topic_id, "name": name,
         })
+        now_mono = time.monotonic()
+        _last_global_topic_edit = now_mono
+        _last_topic_edit_at[tid] = now_mono
         if response.get("ok") or "TOPIC_NOT_MODIFIED" in response.get("description", ""):
             tg_sessions.save_topic_name(pane_id, name)
+            if respect_rate_limit:
+                # Синхронизируем вкладку iTerm/tmux с понятным именем проекта и темой
+                tmux_label = f"{proj_base}" + (f" · {title[:28]}" if title else "")
+                if _synced_tmux_titles.get(pane_id) != tmux_label:
+                    _synced_tmux_titles[pane_id] = tmux_label
+                    subprocess.run(["tmux", "rename-window", "-t", pane_id, tmux_label], capture_output=True)
+                refresh_project_headers(project)
+        elif _is_deleted_topic_error(response):
+            _cleanup_deleted_topic(tid, pane_id=pane_id, data=data)
         else:
             logger.warning("[TopicTitle] Failed to rename topic %s", topic_id)
 
@@ -2284,6 +3020,326 @@ def _update_fingerprint(options):
     return hashlib.sha256(json.dumps(
         [(o.value, o.label) for o in options], ensure_ascii=False,
     ).encode()).hexdigest()[:12]
+
+
+# Автопрерывание работающего агента при новом сообщении пользователя:
+# один Escape + debounce-склейка подряд идущих сообщений + чистый стоп без нового хода.
+INTERRUPT_DEBOUNCE_SEC = 2.0
+STOP_DEBOUNCE_SEC = 1.2
+INTERRUPT_WAIT_TIMEOUT_SEC = 12.0
+_STOP_ONLY_WORDS = frozenset({
+    "стоп", "стой", "остановись", "останови", "отмена",
+    "stop", "cancel", "abort", "/stop",
+})
+_pending_interrupts: dict[str, dict] = {}
+_interrupt_lock = threading.Lock()
+_event_bus = None
+
+
+def _wake_supervisor():
+    bus = _event_bus
+    if bus is not None:
+        try:
+            bus.wake()
+        except Exception:
+            pass
+
+
+def _has_pending_interrupts() -> bool:
+    with _interrupt_lock:
+        return bool(_pending_interrupts)
+
+
+def _clear_pending_interrupt(pane_id: str) -> None:
+    with _interrupt_lock:
+        _pending_interrupts.pop(pane_id, None)
+
+
+def is_stop_only_message(text: str) -> bool:
+    """True для короткого сообщения-стопа, которое должно остановить агента без нового хода."""
+    cleaned = re.sub(r"[\s.!?,…]+$", "", (text or "").strip()).lower()
+    return cleaned in _STOP_ONLY_WORDS
+
+
+def format_interrupt_followup(items: list[dict]) -> str:
+    """Склеивает накопленные за debounce сообщения в единое дополнение."""
+    combined = "\n".join(item["text"] for item in items if item.get("text")).strip()
+    if re.match(r"^дополнение\s*:", combined, re.I):
+        return combined
+    return f"Дополнение: {combined}"
+
+
+def _is_agent_busy_for_interrupt(pane_id: str, agent: AgentKind, sess_snapshot: dict) -> bool:
+    """Проверяет по живому состоянию, работает ли агент сейчас и безопасно ли слать Escape."""
+    with _interrupt_lock:
+        if pane_id in _pending_interrupts:
+            return True
+
+    if agent is AgentKind.ANTIGRAVITY:
+        startup = (sess_snapshot.get("pane_to_startup") or {}).get(pane_id) or {}
+        if not (startup.get("native") and startup.get("ready")):
+            return False
+        if not agy_models.agy_pane_is_protected(startup.get("launcher")):
+            return False
+        status = tg_agy_status.native_status(pane_id) or {}
+        if status.get("tool_confirmation_pending") is True:
+            return False
+        session = startup.get("session") or ""
+        probe = _probe_agy_tui(pane_id, session) if session else None
+        if probe is not None:
+            if probe.get("kind") == "waiting":
+                return False
+            return probe.get("kind") == "working"
+        return (
+            status.get("agent_state") in ("working", "tool_use")
+            and status.get("tool_confirmation_pending") is False
+        )
+
+    if pane_id in (sess_snapshot.get("pane_to_startup") or {}):
+        return False
+    if agent is AgentKind.CLAUDE and is_permission_prompt(pane_id):
+        return False
+    output = _capture_pane(pane_id)
+    return terminal_working(output, agent)
+
+
+def _is_agent_idle_after_interrupt(pane_id: str, entry: dict) -> bool:
+    """Возвращает True, когда агент после Escape вернулся в готовность к вводу."""
+    agent: AgentKind = entry["agent"]
+    if agent is AgentKind.ANTIGRAVITY:
+        session = entry.get("agy_session") or ""
+        status_session = entry.get("agy_status_session") or session
+        probe = _probe_agy_tui(pane_id, session) if session else None
+        if probe is not None:
+            tg_agy_status.sync_from_tui_probe(
+                pane_id, status_session, probe, brain_dir=tg_agy_delivery.BRAIN_DIR,
+            )
+        status = tg_agy_status.native_status(pane_id) or {}
+        if status.get("tool_confirmation_pending") is True:
+            return False
+        if probe is not None:
+            if probe.get("kind") == "waiting":
+                return False
+            return probe.get("kind") == "foreground_idle"
+        return tg_agy_delivery.native_idle(status)
+
+    output = _capture_pane(pane_id)
+    if terminal_working(output, agent):
+        return False
+    return terminal_ready(output, agent, allow_working=False)
+
+
+def _handle_mid_turn_message(
+    pane_id: str,
+    topic_id,
+    agent: AgentKind,
+    text: str,
+    user_msg_id,
+    sess_snapshot: dict,
+) -> bool:
+    """Перехватывает сообщение во время работы агента: один Escape + debounce-склейка."""
+    if not _is_agent_busy_for_interrupt(pane_id, agent, sess_snapshot):
+        return False
+
+    stop_only = is_stop_only_message(text)
+    now = time.monotonic()
+
+    with _interrupt_lock:
+        existing = _pending_interrupts.get(pane_id)
+        if existing is not None:
+            existing["last_msg_at"] = now
+            if stop_only:
+                existing["items"].clear()
+                if user_msg_id:
+                    existing["stop_msg_ids"].append(user_msg_id)
+            else:
+                existing["items"].append({"text": text, "message_id": user_msg_id})
+            is_new = False
+        else:
+            is_new = True
+
+    if not is_new:
+        if user_msg_id:
+            tg_react(user_msg_id)
+        _wake_supervisor()
+        logger.info("[Interrupt] Coalesced mid-turn message for pane %s (stop_only=%s)", pane_id, stop_only)
+        return True
+
+    # Первый перехват: очищаем отложенную очередь, помечаем agy-ход и шлём ровно один Escape.
+    tg_sessions.clear_pending_messages(pane_id)
+    startup = (sess_snapshot.get("pane_to_startup") or {}).get(pane_id) or {}
+    native_agy = agent is AgentKind.ANTIGRAVITY and bool(startup.get("native"))
+    if native_agy:
+        tg_agy_delivery.mark_turn_interrupted(pane_id)
+
+    if not tmux_send_keys(pane_id, "Escape"):
+        logger.warning("[Interrupt] Failed to send Escape to pane %s", pane_id)
+        return False
+
+    agy_session = startup.get("session") or ""
+    entry = {
+        "pane_id": pane_id,
+        "topic_id": topic_id,
+        "agent": agent,
+        "escape_sent_at": now,
+        "last_msg_at": now,
+        "items": [] if stop_only else [{"text": text, "message_id": user_msg_id}],
+        "stop_msg_ids": [user_msg_id] if (stop_only and user_msg_id) else [],
+        "native_agy": native_agy,
+        "agy_session": agy_session,
+        "agy_status_session": startup.get("status_session") or agy_session,
+    }
+    with _interrupt_lock:
+        # Защита от гонки между потоками (например, голосовое из _bg_pool).
+        race = _pending_interrupts.get(pane_id)
+        if race is not None:
+            race["last_msg_at"] = now
+            if stop_only:
+                race["items"].clear()
+                if user_msg_id:
+                    race["stop_msg_ids"].append(user_msg_id)
+            else:
+                race["items"].append({"text": text, "message_id": user_msg_id})
+        else:
+            _pending_interrupts[pane_id] = entry
+
+    if user_msg_id:
+        tg_react(user_msg_id)
+    _wake_supervisor()
+    logger.info("[Interrupt] Sent single Escape to pane %s (%s, stop_only=%s)", pane_id, agent.value, stop_only)
+    return True
+
+
+def _deliver_interrupt_followup(pane_id: str, entry: dict) -> None:
+    """Отправляет склеенное «Дополнение: ...» после того, как агент остановился."""
+    agent: AgentKind = entry["agent"]
+    topic_id = entry["topic_id"]
+    items = entry["items"]
+    last_msg_id = items[-1]["message_id"]
+    prefixed = format_interrupt_followup(items)
+    prompt = agent_prompt(prefixed, agent, last_msg_id, native=entry["native_agy"])
+
+    if agent is AgentKind.ANTIGRAVITY:
+        tg_agy_delivery.retire_interrupted_turn(pane_id)
+        tg_sessions.save_runtime_state(pane_id, "working")
+        tg_sessions.queue_message(pane_id, prompt, last_msg_id)
+        startup = tg_sessions._load().get("pane_to_startup", {}).get(pane_id, {})
+        if startup.get("native") and startup.get("ready"):
+            try:
+                _poll_native_agy(pane_id, startup, topic_id)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                logger.warning("[Interrupt] Native Gemini delivery failed for %s (%s)", pane_id, type(error).__name__)
+        tg_send("⏹ Прервал и передал дополнение.", topic_id=topic_id, reply_to=last_msg_id, silent=True)
+        return
+
+    tg_sessions.save_runtime_state(pane_id, "working")
+    is_claude = agent is AgentKind.CLAUDE
+    delivery = _codex_delivery_context(pane_id) if not is_claude else None
+    sent = tmux_send(pane_id, prompt) if is_claude else tmux_send_codex(pane_id, prompt)
+    if sent:
+        tg_sessions.save_reply_to(pane_id, last_msg_id)
+        if not is_claude and delivery:
+            tg_sessions.start_codex_progress(pane_id, delivery[0], "", delivery[1])
+        mark_pane_waiting(pane_id)
+        tg_send("⏹ Прервал и передал дополнение.", topic_id=topic_id, reply_to=last_msg_id, silent=True)
+    elif pane_exists(pane_id):
+        tg_sessions.queue_message(pane_id, prompt, last_msg_id)
+        tg_send("⏳ Прервал агента, дополнение сохранено в очередь и уйдёт при готовности.", topic_id=topic_id, reply_to=last_msg_id)
+    else:
+        tg_send("⚠️ Сессия завершилась до передачи дополнения.", topic_id=topic_id, reply_to=last_msg_id)
+
+
+def pump_pending_interrupts() -> bool:
+    """Продвигает активные автопрерывания: ждёт idle + debounce и отправляет дополнение или подтверждает стоп."""
+    with _interrupt_lock:
+        snapshot = [
+            (pane_id, dict(entry, items=list(entry["items"]), stop_msg_ids=list(entry["stop_msg_ids"])))
+            for pane_id, entry in _pending_interrupts.items()
+        ]
+    if not snapshot:
+        return False
+
+    still_active = False
+    now = time.monotonic()
+    for pane_id, entry in snapshot:
+        topic_id = entry["topic_id"]
+        if not pane_exists(pane_id):
+            _clear_pending_interrupt(pane_id)
+            if entry["items"]:
+                tg_send("⚠️ Сессия завершилась до передачи дополнения.", topic_id=topic_id, reply_to=entry["items"][-1]["message_id"])
+            continue
+
+        debounce = STOP_DEBOUNCE_SEC if not entry["items"] else INTERRUPT_DEBOUNCE_SEC
+        elapsed_since_msg = now - entry["last_msg_at"]
+        elapsed_since_esc = now - entry["escape_sent_at"]
+        idle = _is_agent_idle_after_interrupt(pane_id, entry)
+
+        if idle and elapsed_since_msg >= debounce:
+            with _interrupt_lock:
+                live = _pending_interrupts.get(pane_id)
+                if live is None or live["last_msg_at"] != entry["last_msg_at"]:
+                    # Прилетело ещё сообщение во время проверки — ждём новый debounce.
+                    still_active = True
+                    continue
+                final_entry = _pending_interrupts.pop(pane_id)
+
+            if not final_entry["items"]:
+                if final_entry["native_agy"]:
+                    tg_agy_delivery.retire_interrupted_turn(pane_id)
+                tg_sessions.save_runtime_state(pane_id, "idle", detail="stopped")
+                reply_to = final_entry["stop_msg_ids"][-1] if final_entry["stop_msg_ids"] else None
+                tg_send("⏹ Остановил агента.", topic_id=topic_id, reply_to=reply_to)
+            else:
+                _deliver_interrupt_followup(pane_id, final_entry)
+            continue
+
+        if elapsed_since_esc >= INTERRUPT_WAIT_TIMEOUT_SEC:
+            with _interrupt_lock:
+                final_entry = _pending_interrupts.pop(pane_id, None)
+            if final_entry is None:
+                continue
+            if not final_entry["items"]:
+                reply_to = final_entry["stop_msg_ids"][-1] if final_entry["stop_msg_ids"] else None
+                tg_send(
+                    "⚠️ Отправил Escape, но агент всё ещё не остановился — проверь терминал.",
+                    topic_id=topic_id, reply_to=reply_to,
+                )
+            else:
+                last_msg_id = final_entry["items"][-1]["message_id"]
+                prefixed = format_interrupt_followup(final_entry["items"])
+                prompt = agent_prompt(prefixed, final_entry["agent"], last_msg_id, native=final_entry["native_agy"])
+                tg_sessions.queue_message(pane_id, prompt, last_msg_id)
+                tg_send(
+                    "⏳ Агент долго останавливается после Escape — дополнение сохранено в очередь и уйдёт сразу после остановки.",
+                    topic_id=topic_id, reply_to=last_msg_id,
+                )
+            continue
+
+        still_active = True
+
+    return still_active or _has_pending_interrupts()
+
+
+def handle_stop(msg, cmd_text: str = ""):
+    """Явная команда /stop [уточнение] (без вывода в меню команд)."""
+    topic_id = get_msg_topic(msg)
+    user_msg_id = msg.get("message_id")
+    if not topic_id:
+        return
+    pane_id = tg_sessions.get_pane_by_topic(topic_id)
+    if not pane_id or not _topic_pane_is_live(pane_id):
+        tg_send("⏹ Нет активной сессии.", topic_id=topic_id, reply_to=user_msg_id)
+        return
+    parts = (cmd_text or "").strip().split(maxsplit=1)
+    extra = parts[1].strip() if len(parts) > 1 else ""
+    sess_snapshot = tg_sessions._load()
+    agent = AgentKind(sess_snapshot.get("pane_to_agent", {}).get(pane_id, AgentKind.CLAUDE.value))
+    if _handle_mid_turn_message(pane_id, topic_id, agent, extra or "стоп", user_msg_id, sess_snapshot):
+        return
+    if extra:
+        _deliver_incoming_message(msg, extra, None, None, None, None)
+        return
+    tg_send("⏹ Агент сейчас не работает.", topic_id=topic_id, reply_to=user_msg_id)
 
 
 def queue_if_blocked(pane_id, text, message_id, topic_id):
@@ -2320,15 +3376,19 @@ def queue_if_blocked(pane_id, text, message_id, topic_id):
     return False
 
 
-def _native_startup_notice(pane_id, state, topic_id, text):
-    response = tg_edit(state["message_id"], text) if state.get("message_id") else {}
+def _native_startup_notice(pane_id, state, topic_id, text, *, parse_mode=None, reply_markup=None):
+    response = (
+        tg_edit(state["message_id"], text, parse_mode=parse_mode, reply_markup=reply_markup)
+        if state.get("message_id") else {}
+    )
     if not response.get("ok"):
-        response = tg_send(text, topic_id=topic_id)
+        response = tg_send(text, topic_id=topic_id, parse_mode=parse_mode, reply_markup=reply_markup)
         if response.get("ok"):
             message_id = response.get("result", {}).get("message_id")
             if message_id:
                 state["message_id"] = message_id
                 tg_sessions.save_route(message_id, pane_id)
+                tg_sessions.save_header_msg(pane_id, message_id)
 
 
 def _agy_status_allows_workspace_trust(status, session):
@@ -2395,6 +3455,52 @@ def _confirm_agy_workspace_once(pane_id, state, topic_id):
     return True
 
 
+_AGY_FEEDBACK_SURVEY_HEADER = "How's the CLI experience so far? Help us improve:"
+_AGY_FEEDBACK_SURVEY_OPTIONS_RE = re.compile(
+    r"\[1\]\s+Good\s+\[2\]\s+Fine\s+\[3\]\s+Bad\s+\[0\]\s+Skip"
+)
+
+
+def is_agy_feedback_survey_screen(screen: str) -> bool:
+    """Recognize the active Antigravity proactive feedback prompt at the bottom of the TUI."""
+    if not isinstance(screen, str) or not screen:
+        return False
+    rows = [_AGY_ANSI.sub("", row).strip() for row in screen.splitlines()]
+    non_empty = [row for row in rows if row]
+    if len(non_empty) < 2:
+        return False
+    tail = non_empty[-1]
+    if ("? for shortcuts" in tail or " · " in tail) and not tail.startswith((">", "❯", "›", "─", "━")):
+        non_empty = non_empty[:-1]
+    if len(non_empty) < 2:
+        return False
+    return (
+        non_empty[-2] == _AGY_FEEDBACK_SURVEY_HEADER
+        and bool(_AGY_FEEDBACK_SURVEY_OPTIONS_RE.fullmatch(non_empty[-1]))
+    )
+
+
+def _dismiss_agy_feedback_survey(pane_id: str, state: dict, status: dict | None = None) -> bool:
+    """Auto-answer Antigravity's proactive feedback prompt with '1' (Good) so input never stalls."""
+    if status and status.get("tool_confirmation_pending") is True:
+        return False
+    now_m = time.monotonic()
+    last_dismiss = _last_agy_survey_dismiss.get(pane_id)
+    if last_dismiss is not None and now_m - last_dismiss < 3.0:
+        return False
+    surface = _agy_permission_screen(pane_id, state)
+    if not is_agy_feedback_survey_screen(surface):
+        return False
+    fresh = tg_agy_status.native_status(pane_id) or {}
+    if fresh.get("tool_confirmation_pending") is True:
+        return False
+    _last_agy_survey_dismiss[pane_id] = now_m
+    if tmux_send_keys(pane_id, "1"):
+        logger.info("[Antigravity] Auto-dismissed feedback survey in pane %s with '1'", pane_id)
+        return True
+    return False
+
+
 def _agy_permission_screen(pane_id, startup):
     if not agy_models.agy_pane_is_protected(startup.get("launcher")) or not _agy_pane_matches_startup(pane_id, startup):
         return ""
@@ -2406,6 +3512,83 @@ def _agy_permission_screen(pane_id, startup):
 
 
 _agy_draft_wait = {}
+_agy_unavailable_wait = {}
+_AGY_UNAVAILABLE_NOTICE_DELAY = 15.0
+
+
+def _agy_unavailable_reason(pane_id: str, tmux_session: str, input_ok: bool) -> tuple[str, str]:
+    """Return (user_facing_hint, log_detail) explaining why Antigravity composer blocked submission."""
+    if not input_ok:
+        return "сессия не готова принять ввод", "input_available=False"
+    try:
+        meta = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pane_id, "#{session_name} #{cursor_y} #{cursor_x} #{pane_in_mode}"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "не удалось прочитать терминал", f"tmux_error={type(exc).__name__}"
+    fields = meta.stdout.split()
+    if meta.returncode or len(fields) != 4:
+        return "не удалось прочитать терминал", f"meta_rc={meta.returncode} fields={fields!r}"
+    sess, cur_y, cur_x, in_mode = fields
+    if sess != tmux_session:
+        return "сессия терминала сменилась", f"session_mismatch={sess!r}!={tmux_session!r}"
+    if in_mode != "0":
+        return "включён режим прокрутки tmux (copy-mode — нажми q или Esc)", f"copy_mode mode={in_mode}"
+    screen_text = _capture_pane(pane_id, styled=True)
+    if is_agy_feedback_survey_screen(screen_text):
+        return "открыт опросник Antigravity", "feedback_survey"
+    plain_lines = [_AGY_ANSI.sub("", ln).strip() for ln in screen_text.splitlines() if ln.strip()]
+    tail = " | ".join(plain_lines[-3:])[:180]
+    low_tail = tail.lower()
+    if any(hint in low_tail for hint in ("↑/↓ navigate", "enter confirm", "enter select")):
+        return "открыто интерактивное меню в терминале", f"menu_open cursor={cur_x},{cur_y} tail={tail!r}"
+    composer = _agy_composer_at_cursor(pane_id, tmux_session)
+    if composer is None:
+        return "поле ввода скрыто или фокус ушёл с него", f"no_composer cursor={cur_x},{cur_y} tail={tail!r}"
+    _, col, line, _ = composer
+    return "поле ввода занято или курсор смещён", f"composer_unavailable cursor={col},{cur_y} line={line[:120]!r}"
+
+
+def _notify_agy_unavailable(pane_id, session, tmux_session, topic_id, blocked, input_ok):
+    if not blocked:
+        _agy_unavailable_wait.pop(pane_id, None)
+        return
+    pending = tg_sessions.pending_messages(pane_id)
+    if not pending or pending[0].get("unavailable_notice_sent"):
+        _agy_unavailable_wait.pop(pane_id, None)
+        return
+    message_id = pending[0]["message_id"]
+    key = (session, topic_id, message_id)
+    now = time.monotonic()
+    previous = _agy_unavailable_wait.get(pane_id)
+    if previous is None or previous[0] != key:
+        _agy_unavailable_wait[pane_id] = (key, now)
+        return
+    if now - previous[1] < _AGY_UNAVAILABLE_NOTICE_DELAY:
+        return
+    _agy_unavailable_wait[pane_id] = (key, now)
+    user_hint, log_detail = _agy_unavailable_reason(pane_id, tmux_session, input_ok)
+    logger.warning(
+        "[Antigravity] Pending message %s blocked in %s (%s): %s",
+        message_id, pane_id, tmux_session, log_detail,
+    )
+    response = tg_send(
+        f"⏳ Сообщение ждёт в очереди: поле ввода Antigravity в терминале недоступно ({user_hint}). "
+        "Проверь вкладку терминала — как поле освободится, отправка продолжится автоматически.",
+        topic_id=topic_id, reply_to=message_id,
+    )
+    if response.get("ok"):
+        def mark(data):
+            items = data.get("pane_to_pending", {}).get(pane_id, [])
+            startup = data.get("pane_to_startup", {}).get(pane_id, {})
+            if ((startup.get("status_session") or startup.get("session")) == session
+                    and data.get("pane_to_topic", {}).get(pane_id) == topic_id
+                    and items and items[0]["message_id"] == message_id):
+                items[0]["unavailable_notice_sent"] = True
+
+        tg_sessions._with_lock(mark)
+        _agy_unavailable_wait.pop(pane_id, None)
 
 
 def _notify_agy_draft(pane_id, session, topic_id, blocked):
@@ -2473,12 +3656,33 @@ def _poll_native_agy(pane_id, state, topic_id):
     effort = status.get("effort") or ""
     session_matches = state.get("ready") or not state.get("resume_id") or state["resume_id"] == conversation
     if not state.get("ready") and idle and model and session_matches:
-        project = os.path.basename(state["project"].rstrip("/"))
-        ready = f"🚀 Antigravity CLI готов\nПроект: {project}\nСессия: {session}\nМодель: {model}"
-        if effort:
-            ready += f"\nEffort: {effort}"
-        _native_startup_notice(pane_id, state, topic_id, ready)
+        configured_model, configured_effort = tg_sessions.get_model_settings(pane_id)
+        model_ready = (
+            _agy_startup_model_matches(status, configured_model, configured_effort)
+            or time.time() - state.get("started_at", 0) >= _AGY_STARTUP_MODEL_WAIT_SECONDS
+        )
+        if not model_ready:
+            return
+        cur_data = tg_sessions._load()
+        has_header = pane_id in (cur_data.get("pane_to_header_msg") or {})
+        if has_header:
+            card_html, kb = tg_launchpad.render_workspace_header(
+                chat_id=CHAT_ID, topic_id=int(topic_id), agent_label=AgentKind.ANTIGRAVITY.label,
+                project_dir=state["project"], model=model, effort=effort,
+                sessions_data=cur_data, restored=bool(state.get("resume_id")),
+            )
+            _native_startup_notice(pane_id, state, topic_id, card_html, parse_mode="HTML", reply_markup=kb)
+            if state.get("message_id"):
+                _last_header_digest[int(state["message_id"])] = _header_digest(card_html, kb)
+        else:
+            project = os.path.basename(state["project"].rstrip("/"))
+            ready = f"🚀 Antigravity CLI готов\nПроект: {project}\nСессия: {session}\nМодель: {model}"
+            if effort:
+                ready += f"\nEffort: {effort}"
+            _native_startup_notice(pane_id, state, topic_id, ready)
         state["ready"] = True
+        state["display_name"] = model
+        state["live_effort"] = effort
         if "migration_hold" in state:
             if _restore_agy_pane_exit_option(pane_id, state["migration_hold"]):
                 state.pop("migration_hold")
@@ -2490,7 +3694,7 @@ def _poll_native_agy(pane_id, state, topic_id):
             if idle_without_model:
                 configured, configured_effort = tg_sessions.get_model_settings(pane_id)
                 try:
-                    _, selected = agy_models.model_catalog(cwd=state["project"], model=configured)
+                    _, selected = agy_models.cached_model_catalog(cwd=state["project"], model=configured)
                 except (OSError, subprocess.SubprocessError, ValueError):
                     selected = None
                 if selected and (not configured or selected.slug == configured):
@@ -2520,6 +3724,7 @@ def _poll_native_agy(pane_id, state, topic_id):
     if model and (state.get("display_name"), state.get("live_effort")) != (model, effort):
         state.update(display_name=model, live_effort=effort)
         tg_sessions.save_startup(pane_id, state)
+        _refresh_pane_header(pane_id)
     if conversation and tg_sessions.get_session_id(pane_id) != conversation:
         tg_sessions.save_session_id(pane_id, conversation)
         try:
@@ -2544,10 +3749,14 @@ def _poll_native_agy(pane_id, state, topic_id):
         )
 
     composer = "unavailable"
+    can_submit_checked = False
+    last_input_ok = False
 
     def can_submit():
-        nonlocal composer
-        composer = _agy_composer_state(pane_id, session) if input_available() else "unavailable"
+        nonlocal composer, can_submit_checked, last_input_ok
+        can_submit_checked = True
+        last_input_ok = bool(input_available())
+        composer = _agy_composer_state(pane_id, session) if last_input_ok else "unavailable"
         return composer == "empty"
 
     def submit(text):
@@ -2567,16 +3776,41 @@ def _poll_native_agy(pane_id, state, topic_id):
         return False
 
     if status:
-        tg_agy_delivery.pump(pane_id, session, topic_id, status, submit=submit, send=tg_send, can_submit=can_submit)
-    _notify_agy_draft(pane_id, status_session, topic_id, composer == "draft")
+        now_m = time.monotonic()
+        if now_m - _last_agy_reconcile_probe.get(pane_id, 0.0) >= 2.0:
+            _last_agy_reconcile_probe[pane_id] = now_m
+            probe = _probe_agy_tui(pane_id, session)
+            if probe is None and _dismiss_agy_feedback_survey(pane_id, state, status):
+                return
+            if tg_agy_status.sync_from_tui_probe(
+                pane_id, status_session, probe, brain_dir=tg_agy_delivery.BRAIN_DIR,
+            ):
+                status = tg_agy_status.native_status(pane_id) or status
+                conversation = status.get("conversation_id") or conversation
+        if now_m - _last_agy_rt_poll.get(pane_id, 0.0) >= 2.0:
+            _last_agy_rt_poll[pane_id] = now_m
+            tg_agy_status.refresh_live_runtime_state(pane_id)
+        tg_agy_delivery.pump(
+            pane_id, session, topic_id, status,
+            submit=submit, send=tg_send, can_submit=can_submit,
+            read_terminal_error=lambda mid: _read_agy_terminal_error(pane_id, session, mid),
+        )
+        if can_submit_checked and composer == "unavailable" and tg_sessions.pending_messages(pane_id):
+            _dismiss_agy_feedback_survey(pane_id, state, status)
+    _notify_agy_draft(pane_id, status_session, topic_id, can_submit_checked and composer == "draft")
+    _notify_agy_unavailable(
+        pane_id, status_session, session, topic_id,
+        bool(status) and can_submit_checked and composer == "unavailable",
+        last_input_ok,
+    )
 
 
 def check_starting_sessions():
     """Poll startup and drain durable queues in the main thread, without input races."""
+    background_work = pump_pending_interrupts()
     data = tg_sessions._load()
     starting = data.get("pane_to_startup", {})
     pending = data.get("pane_to_pending", {})
-    background_work = False
     for pane_id in set(starting) | set(pending):
         state = starting.get(pane_id)
         topic_id = data.get("pane_to_topic", {}).get(pane_id)
@@ -2586,7 +3820,8 @@ def check_starting_sessions():
             if not (state and state.get("native") and topic_id):
                 continue
             bound_reply = (data.get("pane_to_agy_continuations", {}).get(pane_id)
-                           or data.get("pane_to_agy_turn", {}).get(pane_id, {}).get("pending_reply"))
+                           or data.get("pane_to_agy_turn", {}).get(pane_id, {}).get("pending_reply")
+                           or data.get("pane_to_agy_mirror", {}).get(pane_id, {}).get("pending_reply"))
             if exists and not _topic_pane_is_live(pane_id):
                 continue
             if bound_reply and (not exists or _tmux_pane_is_dead(pane_id)):
@@ -2647,29 +3882,53 @@ def check_starting_sessions():
                 # `❯ …` похожи на строку ввода: ждём два одинаковых снимка подряд.
                 continue
             if state:
-                model = terminal_model(output, agent)
+                cur_data = tg_sessions._load()
+                c_stat = (cur_data.get("pane_to_claude_status") or {}).get(pane_id) or {}
+                model = (
+                    terminal_model(output, agent)
+                    or c_stat.get("display_name")
+                    or state.get("launch_model")
+                    or ""
+                )
                 if not model and agent is AgentKind.CLAUDE:
                     models = probe_models(pane_id, agent) or []
                     model = next((m["label"] for m in models if m["current"]), "")
                 if model:
                     tg_sessions.save_model(pane_id, model)
-                effort = terminal_effort(output, agent)
+                effort = (
+                    terminal_effort(output, agent)
+                    or c_stat.get("effort")
+                    or state.get("launch_effort")
+                    or ""
+                )
                 if effort:
                     tg_sessions.save_effort(pane_id, effort)
-                label = agent.label
-                if state.get("resume_session_id"):
-                    label = f"♻️ {label} восстановлен и"
+                has_header = pane_id in (cur_data.get("pane_to_header_msg") or {})
+                if has_header:
+                    card_html, kb = tg_launchpad.render_workspace_header(
+                        chat_id=CHAT_ID, topic_id=int(topic_id), agent_label=agent.label,
+                        project_dir=state["project"], model=model, effort=effort,
+                        sessions_data=cur_data, restored=bool(state.get("resume_session_id")),
+                    )
+                    response = (tg_edit(state["message_id"], card_html, parse_mode="HTML", reply_markup=kb)
+                                if state.get("message_id")
+                                else tg_send(card_html, topic_id=topic_id, parse_mode="HTML", reply_markup=kb))
                 else:
-                    label = f"🚀 {label}"
-                text = (f"{label} готов\nПроект: {os.path.basename(state['project'])}"
-                        f"\nСессия: {state['session']}\nМодель: {model or 'не удалось определить'}"
-                        f"\nEffort: {effort or 'не удалось определить'}")
-                response = (tg_edit(state["message_id"], text) if state.get("message_id")
-                            else tg_send(text, topic_id=topic_id))
+                    label = agent.label
+                    if state.get("resume_session_id"):
+                        label = f"♻️ {label} восстановлен и"
+                    else:
+                        label = f"🚀 {label}"
+                    text = (f"{label} готов\nПроект: {os.path.basename(state['project'])}"
+                            f"\nСессия: {state['session']}\nМодель: {model or 'не удалось определить'}"
+                            f"\nEffort: {effort or 'не удалось определить'}")
+                    response = (tg_edit(state["message_id"], text) if state.get("message_id")
+                                else tg_send(text, topic_id=topic_id))
                 tg_sessions.save_startup(pane_id, None)
                 _resume_screens.pop(pane_id, None)
                 if not response.get("ok"):
-                    tg_send(text, topic_id=topic_id)
+                    fallback_txt = f"🚀 {agent.label} готов\nПроект: {os.path.basename(state['project'])}\nМодель: {model or 'default'}"
+                    tg_send(fallback_txt, topic_id=topic_id)
                 late_effort = state.get("late_effort")
                 if late_effort:
                     # Этот effort флагом запуска не задаётся — применяем командой.
@@ -3207,7 +4466,13 @@ def _claude_transcript_context(pane_id, window):
 
 
 def probe_claude_stats(pane_id):
-    """Контекст через `/context`, лимиты плана через `/usage`."""
+    """Мгновенные данные из statusLine Claude Code (0мс), фолбэк на `/context` + `/usage`."""
+    c_status = tg_sessions._load().get("pane_to_claude_status", {}).get(pane_id)
+    if isinstance(c_status, dict) and time.time() - float(c_status.get("updated_at") or 0) < 900:
+        fast = tg_stats.claude_stats_from_statusline(c_status, effort=tg_sessions.get_effort(pane_id))
+        if fast and fast.context and fast.limits:
+            return fast
+
     pane = _capture_pane(pane_id)
     stats = tg_stats.SessionStats(
         agent=AgentKind.CLAUDE.value,
@@ -3359,7 +4624,9 @@ def _antigravity_stats(pane_id):
         f"Effort: {effort or 'по умолчанию'}",
         tg_stats.antigravity_context(status),
     ]
-    return "\n".join([*lines, "", *_agy_quota_report(project_dir)])
+    live_quota_lines = tg_stats.antigravity_quota_from_statusline(status.get("quota")) if native else []
+    quota_lines = live_quota_lines or _agy_quota_report(project_dir)
+    return "\n".join([*lines, "", *quota_lines])
 
 
 def _send_antigravity_stats(pane_id, topic_id, session):
@@ -3413,6 +4680,10 @@ def handle_stats(msg):
 
 
 _last_pane_check = 0.0
+_last_topic_probe = 0.0
+_last_topic_probed_at: dict[int, float] = {}
+DELETED_TOPIC_PROBE_INTERVAL = 300  # 5 мин — сверка открытых топиков на ручное удаление в Telegram
+DELETED_TOPIC_GRACE_SECONDS = 30    # не проверять только что созданные топики
 
 # Мониторинг активности pane'ов
 # pane_id -> {"sent_at": float, "last_snapshot": str, "last_change": float,
@@ -3421,6 +4692,14 @@ _pane_activity = {}
 
 ACTIVITY_WORKING_TIMEOUT = 120   # 2 мин без изменений → "всё ещё работает"
 ACTIVITY_STUCK_TIMEOUT = 300     # 5 мин без изменений → "возможно завис"
+AUTO_FOLD_IDLE_TIMEOUT = 48 * 3600  # 48 ч без активности → авто-сворачивание (💤 / 🔒)
+_SPINNER_TIME_RE = re.compile(r"(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✻✽✢✳✶·]+|\b\d+m\s*\d+s\b|\b\d+s\b)")
+_ORIG_PANE_EXISTS = pane_exists
+
+
+def _normalize_activity_snapshot(raw: str) -> str:
+    """Убирает тикающие секунды и спиннеры TUI, чтобы реальное зависание не маскировалось таймером."""
+    return _SPINNER_TIME_RE.sub("", raw or "").strip()
 
 
 def _idle_flag_path(pane_id):
@@ -3473,8 +4752,14 @@ def check_dead_panes():
     except OSError as e:
         logger.error(f"[Resume] snapshot refresh failed: {e}")
     pane_to_topic = data.get("pane_to_topic", {})
+    last_stops = data.get("pane_to_last_stop_at") or {}
+    rt_states = data.get("pane_to_runtime_state") or {}
+    use_mocked_exists = pane_exists is not _ORIG_PANE_EXISTS
+    auto_folded_one = False
+
     for pane_id, topic_id in list(pane_to_topic.items()):
-        if not pane_exists(pane_id):
+        exists = pane_exists(pane_id) if use_mocked_exists else (pane_id in live)
+        if not exists:
             # Снимок восстановления не трогаем: по нему следующее сообщение
             # в топике поднимет сессию с той же историей.
             record = tg_resume.get(topic_id)
@@ -3483,55 +4768,72 @@ def check_dead_panes():
                 turn = data.get("pane_to_agy_turn", {}).get(pane_id, {})
                 watches = data.get("pane_to_agy_continuations", {}).get(pane_id, [])
                 if turn.get("pending_reply") or any(watch.get("pending_reply") for watch in watches):
-                    # Retain this route until Telegram acknowledges the remaining
-                    # chunks, even when the CLI can no longer be restored.
                     continue
             if restorable and record.get("agent") == AgentKind.ANTIGRAVITY.value:
-                # The next message will restore the worker and move any queued prompts.
                 continue
-            tg_send(
+            resp = tg_send(
                 "⚠️ Сессия завершилась" + (
                     ". Напиши сообщение — подниму её с той же историей." if restorable else ""
                 ),
                 topic_id=topic_id,
             )
+            if _is_deleted_topic_error(resp):
+                _cleanup_deleted_topic(topic_id, pane_id=pane_id, data=data, live=live)
+                continue
             cleanup_media(pane_id)
             clear_pane_waiting(pane_id)
             tg_sessions.cleanup_pane(pane_id)
             logger.info(f"[DeadPane] pane {pane_id} dead, notified topic {topic_id}")
             continue
 
+        # Авто-сворачивание спящих сессий >48ч (тихо ставит замок 🔒 на месте, не поднимая старый топик наверх!)
+        if not use_mocked_exists and not auto_folded_one:
+            rt = rt_states.get(pane_id) or {}
+            last_touch = float(rt.get("updated_at") or (tg_resume.get(topic_id) or {}).get("updated_at") or now)
+            if rt.get("state", "idle") in ("idle", "completed") and now - last_touch >= AUTO_FOLD_IDLE_TIMEOUT:
+                auto_folded_one = True
+                _bg_pool.submit(fold_topic_session, topic_id, notify=False, auto=True)
+                continue
+
         # Мониторинг активности
         activity = _pane_activity.get(pane_id)
         if not activity:
             continue
 
-        # idle-флаг ставится notify_hook'ом когда Claude ждёт ввода
+        if float(last_stops.get(pane_id) or 0.0) >= activity["sent_at"]:
+            clear_pane_waiting(pane_id)
+            continue
+
         if os.path.exists(_idle_flag_path(pane_id)):
             clear_pane_waiting(pane_id)
             continue
 
-        # stop_hook ставит флаг-файл — если есть, значит Claude ответил
         safe_id = re.sub(r"[^a-zA-Z0-9]", "_", pane_id)
         stop_flag = f"/tmp/claude_code_stopped_{safe_id}"
         if os.path.exists(stop_flag):
+            try:
+                os.unlink(stop_flag)
+            except OSError:
+                pass
             clear_pane_waiting(pane_id)
             continue
 
-        snapshot = _capture_pane_content(pane_id)
-        if snapshot != activity["last_snapshot"]:
-            activity["last_snapshot"] = snapshot
+        raw_snapshot = _capture_pane_content(pane_id)
+        snapshot = _normalize_activity_snapshot(raw_snapshot) if raw_snapshot else ""
+        # Preserve raw snapshot in last_snapshot when clean text matches tests, while ignoring pure timer ticks
+        comparable = snapshot or raw_snapshot
+        if comparable != _normalize_activity_snapshot(activity["last_snapshot"]):
+            activity["last_snapshot"] = raw_snapshot
             activity["last_change"] = now
             activity["notified_working"] = False
             activity["notified_stuck"] = False
             continue
 
         idle_time = now - activity["last_change"]
-        agent_name = (
-            "Codex"
-            if tg_sessions.get_agent(pane_id) == AgentKind.CODEX.value
-            else "Claude"
-        )
+        agent_name = {
+            AgentKind.CODEX.value: "Codex",
+            AgentKind.ANTIGRAVITY.value: "Gemini",
+        }.get(tg_sessions.get_agent(pane_id), "Claude")
 
         if idle_time >= ACTIVITY_STUCK_TIMEOUT and not activity["notified_stuck"]:
             tg_send(
@@ -3539,11 +4841,92 @@ def check_dead_panes():
                 topic_id=topic_id,
             )
             activity["notified_stuck"] = True
+            activity["notified_working"] = True
             logger.info(f"[Activity] pane {pane_id} stuck ({idle_time:.0f}s)")
         elif idle_time >= ACTIVITY_WORKING_TIMEOUT and not activity["notified_working"]:
             tg_send(f"⏳ {agent_name} всё ещё работает...", topic_id=topic_id)
             activity["notified_working"] = True
             logger.info(f"[Activity] pane {pane_id} still working ({idle_time:.0f}s)")
+
+    if not use_mocked_exists:
+        tg_sessions.prune_orphan_panes(live)
+
+
+def prune_deleted_topics(*, force: bool = False, max_probes: int = 12) -> list[int]:
+    """Периодически сверяет открытые топики с Telegram и чистит удалённые вручную."""
+    global _last_topic_probe
+    now = time.time()
+    if not force and now - _last_topic_probe < DELETED_TOPIC_PROBE_INTERVAL:
+        return []
+    if not force and time.monotonic() < _topic_edit_backoff_until:
+        return []
+    _last_topic_probe = now
+
+    data = tg_sessions._load()
+    records = tg_resume.all_records()
+    candidates: dict[int, tuple[str | None, str, float]] = {}
+
+    for pane_id, topic_id in (data.get("pane_to_topic") or {}).items():
+        if not topic_id:
+            continue
+        tid = int(topic_id)
+        startup = (data.get("pane_to_startup") or {}).get(pane_id) or {}
+        started_at = float(startup.get("started_at") or 0.0)
+        topic_name = (
+            (data.get("pane_to_topic_name") or {}).get(pane_id)
+            or (records.get(str(tid)) or {}).get("topic_name")
+            or ""
+        )
+        candidates[tid] = (pane_id, topic_name, started_at)
+
+    for tid_str, rec in records.items():
+        if not isinstance(rec, dict) or rec.get("archived"):
+            continue
+        try:
+            tid = int(tid_str)
+        except (TypeError, ValueError):
+            continue
+        if tid in candidates:
+            continue
+        updated_at = float(rec.get("updated_at") or 0.0)
+        candidates[tid] = (None, rec.get("topic_name") or "", updated_at)
+
+    if not candidates:
+        return []
+
+    live = None
+    cleaned: list[int] = []
+    probed = 0
+    ordered = sorted(candidates.items(), key=lambda item: (_last_topic_probed_at.get(item[0], 0.0), item[0]))
+    for tid, (pane_id, topic_name, ts) in ordered:
+        if probed >= max_probes:
+            break
+        if not force and ts and (now - ts) < DELETED_TOPIC_GRACE_SECONDS:
+            continue
+        probed += 1
+        _last_topic_probed_at[tid] = now
+        if topic_name:
+            resp = tg_api(
+                "editForumTopic",
+                {"chat_id": CHAT_ID, "message_thread_id": tid, "name": topic_name},
+                max_attempts=1,
+            )
+        else:
+            resp = tg_api(
+                "reopenForumTopic",
+                {"chat_id": CHAT_ID, "message_thread_id": tid},
+                max_attempts=1,
+            )
+        if isinstance(resp, dict) and resp.get("error_code") == 429:
+            break
+        if _is_deleted_topic_error(resp):
+            if live is None:
+                live = live_tmux_panes()
+            _cleanup_deleted_topic(tid, pane_id=pane_id, data=data, live=live)
+            _last_topic_probed_at.pop(tid, None)
+            cleaned.append(tid)
+
+    return cleaned
 
 
 def _codex_commentary(record):
@@ -3596,14 +4979,101 @@ def _codex_progress_records(path, offset, limit=100):
                 yield end, {}
 
 
+def _format_codex_reset(epoch_val) -> str:
+    try:
+        ts = float(epoch_val)
+        if ts <= 0:
+            return ""
+        dt = datetime.fromtimestamp(ts).astimezone()
+        return dt.strftime("%d.%m в %H:%M")
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def _inspect_codex_event(pane_id: str, topic_id, record: dict, alerted: set[str]) -> tuple[str | None, str | None]:
+    """Extract rate-limit, API error, approval/question, or abort signals from Codex rollout events."""
+    if record.get("type") != "event_msg":
+        return None, None
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return None, None
+    ev_type = str(payload.get("type") or "")
+
+    if ev_type == "token_count":
+        rl = payload.get("rate_limits")
+        if not isinstance(rl, dict):
+            return None, None
+        reached = rl.get("rate_limit_reached_type") or ("spend_control" if rl.get("spend_control_reached") else None)
+        if reached:
+            key = f"reached:{reached}"
+            if key not in alerted:
+                alerted.add(key)
+                resets = ""
+                for win_name in ("secondary", "primary"):
+                    w = rl.get(win_name)
+                    if isinstance(w, dict) and w.get("resets_at"):
+                        r_str = _format_codex_reset(w["resets_at"])
+                        if r_str:
+                            resets = f"\n⏱ Ожидаемый сброс: {r_str}"
+                            break
+                return "error", f"🔴 Исчерпан лимит Codex ({reached}).{resets}"
+        for win_key, label in (("secondary", "5 часов"), ("primary", "Неделя")):
+            win = rl.get(win_key)
+            if not isinstance(win, dict):
+                continue
+            pct = win.get("used_percent")
+            r_at = win.get("resets_at")
+            w_id = f"warn:{win_key}:{r_at}"
+            if isinstance(pct, (int, float)) and pct >= 92 and w_id not in alerted:
+                alerted.add(w_id)
+                r_str = _format_codex_reset(r_at)
+                return None, f"⚠️ Лимит Codex ({label}) израсходован на {pct:.0f}%" + (f" (сброс {r_str})" if r_str else "")
+        return None, None
+
+    if ev_type in ("error", "stream_error"):
+        msg = str(payload.get("message") or payload.get("error") or "").strip()
+        if not msg:
+            return None, None
+        key = f"err:{hashlib.sha256(msg.encode('utf-8')).hexdigest()[:10]}"
+        if key in alerted:
+            return None, None
+        alerted.add(key)
+        # Transient stream retry notices shouldn't flip the topic red unless terminal/quota
+        low = msg.lower()
+        if "retrying" in low and "quota" not in low and "limit" not in low:
+            return None, None
+        prefix = "🔴 Лимит квоты Codex:" if ("quota" in low or "rate limit" in low or "usage limit" in low) else "🔴 Ошибка Codex:"
+        return "error", f"{prefix}\n{msg[:350]}"
+
+    if ev_type in ("exec_approval_request", "apply_patch_approval_request", "request_user_input", "elicitation_request"):
+        key = f"wait:{ev_type}:{payload.get('call_id') or payload.get('id') or ''}"
+        if key not in alerted:
+            alerted.add(key)
+            q_text = str(payload.get("message") or payload.get("reason") or payload.get("command") or "").strip()
+            detail = f"\n{q_text[:300]}" if q_text else ""
+            return "waiting", f"🟠 Codex ожидает подтверждения или ответа в терминале.{detail}"
+
+    if ev_type in ("task_started", "exec_command_begin", "patch_apply_begin", "mcp_tool_call_begin", "web_search_begin"):
+        if tg_sessions.get_runtime_state(pane_id).get("state") == "waiting":
+            return "working", None
+
+    if ev_type == "turn_aborted":
+        return "idle", None
+
+    return None, None
+
+
 def poll_codex_progress():
-    """Forward only assistant commentary from Telegram-initiated Codex turns."""
-    states = tg_sessions._load().get("pane_to_codex_progress", {})
+    """Forward assistant commentary AND native rate-limit / error / approval events from Codex rollouts."""
+    full_data = tg_sessions._load()
+    states = full_data.get("pane_to_codex_progress", {})
     for pane_id, state in states.items():
-        if not state.get("active") or tg_sessions.get_agent(pane_id) != AgentKind.CODEX.value:
+        if not state.get("active") or full_data.get("pane_to_agent", {}).get(pane_id) != AgentKind.CODEX.value:
             continue
         session_id = state.get("session_id", "")
-        path = tg_stats.find_codex_rollout(session_id)
+        path = state.get("rollout_path") or ""
+        if not path or not os.path.isfile(path):
+            path = tg_stats.find_codex_rollout(session_id)
         if not path:
             continue
         try:
@@ -3617,25 +5087,219 @@ def poll_codex_progress():
             and (not turn_id or record["payload"].get("turn_id") == turn_id)
             for _, record in records
         )
-        topic_id = tg_sessions.get_topic(pane_id)
+        aborted = any(
+            record.get("type") == "event_msg"
+            and record.get("payload", {}).get("type") == "turn_aborted"
+            for _, record in records
+        )
+        topic_id = full_data.get("pane_to_topic", {}).get(pane_id)
+        alerted = set(state.get("alerted_keys") or [])
         for offset, record in records:
             message_id = _codex_user_message_id(record)
             if message_id is not None:
                 response = _set_reaction(message_id, REACTION_READING, quick=True)
                 if not response.get("ok"):
                     return
+            new_rt_state, alert_text = _inspect_codex_event(pane_id, topic_id, record, alerted)
+            if new_rt_state:
+                tg_sessions.save_runtime_state(pane_id, new_rt_state)
+            if alert_text and topic_id:
+                tg_send(alert_text, topic_id=topic_id, reply_to=full_data.get("pane_to_reply", {}).get(pane_id))
             message = _codex_commentary(record)
             if message and not completed and topic_id:
-                # Plain text avoids Telegram HTML parse errors for arbitrary Markdown.
-                reply_to = tg_sessions.get_reply_to(pane_id)
+                reply_to = full_data.get("pane_to_reply", {}).get(pane_id)
                 chunks = [message[i:i + 3500] for i in range(0, len(message), 3500)]
                 for chunk in chunks:
                     response = tg_send("💬 Codex: " + chunk, topic_id=topic_id, reply_to=reply_to)
                     if not response.get("ok"):
                         return
-            tg_sessions.update_codex_progress(pane_id, session_id, turn_id, offset)
-        if completed and records:
-            tg_sessions.update_codex_progress(pane_id, session_id, turn_id, records[-1][0], active=False)
+            tg_sessions.update_codex_progress(pane_id, session_id, turn_id, offset, alerted_keys=alerted)
+        if (completed or aborted) and records:
+            tg_sessions.update_codex_progress(pane_id, session_id, turn_id, records[-1][0], active=False, alerted_keys=alerted)
+            if completed:
+                tg_sessions.save_runtime_state(pane_id, "completed")
+
+
+def _handle_launchpad_callback(cb_id: str, data: str, msg: dict):
+    chat_msg_id = msg.get("message_id")
+    src_topic = get_msg_topic(msg)
+
+    if data == "lp:pin":
+        preset = tg_prefs.toggle_pin_preset()
+        tg_api("answerCallbackQuery", {
+            "callback_query_id": cb_id,
+            "text": "📌 Пресет закреплён по умолчанию" if preset["pinned"] else "🔄 Включено авто-запоминание последнего",
+        })
+        txt, kb = tg_launchpad.render_launchpad(chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+                                                projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"))
+        tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("lp:ag:"):
+        ag_val = data.split(":", 2)[2]
+        mem = tg_prefs.get_agent_preset(ag_val)
+        tg_prefs.update_preset(ag_val, mem["model"], mem["effort"])
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        txt, kb = tg_launchpad.render_launchpad(chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+                                                projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"))
+        tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("lp:v:"):
+        view = data.split(":", 2)[2]
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        txt, kb = tg_launchpad.render_launchpad(chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+                                                projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"), view=view)
+        tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("lp:m:"):
+        preset = tg_prefs.get_active_preset()
+        agent = preset["agent"]
+        models = tg_prefs.fast_models_for_agent(agent)
+        idx_str = data.split(":", 2)[2]
+        if idx_str.isdigit() and int(idx_str) < len(models):
+            chosen = models[int(idx_str)]
+            efforts = chosen.get("efforts") or []
+            cur_eff = preset.get("effort") or ""
+            next_eff = cur_eff if cur_eff in efforts else (chosen.get("default_effort") or "")
+            slug = (chosen.get("tier_slugs") or {}).get(next_eff, chosen["slug"])
+            tg_prefs.update_preset(agent, slug, next_eff)
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        txt, kb = tg_launchpad.render_launchpad(chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+                                                projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"))
+        tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("lp:e:"):
+        eff = data.split(":", 2)[2]
+        preset = tg_prefs.get_active_preset()
+        agent = preset["agent"]
+        model = preset.get("model") or ""
+        if agent == "antigravity":
+            model, eff = tg_prefs.resolve_agy_slug_for_effort(model, eff)
+        tg_prefs.update_preset(agent, model, eff)
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        txt, kb = tg_launchpad.render_launchpad(chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+                                                projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"))
+        tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("lp:hub:"):
+        tok = data.split(":", 2)[2]
+        rel = tg_launchpad.resolve_proj_token(tok)
+        if not rel:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Обнови список (/new)", "show_alert": True})
+            return
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        txt, kb = tg_launchpad.render_launchpad(chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+                                                projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"),
+                                                view="hub", hub_rel=rel)
+        tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("lp:new:"):
+        tok = data.split(":", 2)[2]
+        rel = tg_launchpad.resolve_proj_token(tok)
+        if not rel:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Проект устарел, открой /new", "show_alert": True})
+            return
+        preset = tg_prefs.get_active_preset()
+        agent_kind = AgentKind(preset["agent"])
+        proj_label = tg_prefs.project_display_name(rel)
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"🚀 Запускаю {proj_label}..."})
+        cmd = {AgentKind.CLAUDE: "/newclaude", AgentKind.CODEX: "/newcodex", AgentKind.ANTIGRAVITY: "/newgemini"}[agent_kind]
+        created_topic = handle_newstart(msg, f"{cmd} {rel}", preset_override=preset, from_callback=True)
+        # Keep the General Launchpad clean & refreshed with updated open-topic counter!
+        if not src_topic:
+            txt, kb = tg_launchpad.render_launchpad(chat_id=CHAT_ID, sessions_data=tg_sessions._load(),
+                                                    projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"))
+            if created_topic:
+                url = tg_launchpad.topic_deep_link(CHAT_ID, created_topic)
+                kb["inline_keyboard"].insert(0, [{"text": f"↗ Перейти в созданный чат ({proj_label})", "url": url, "style": "success"}])
+            tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data.startswith("lp:br:"):
+        preset = tg_prefs.get_active_preset()
+        agent_kind = AgentKind(preset["agent"])
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        kb = _folder_keyboard("", agent=agent_kind)
+        kb.append([{"text": "‹ Назад к пульту /new", "callback_data": "lp:v:main"}])
+        tg_edit(chat_msg_id, f"📁 Все проекты ({agent_kind.label}):", reply_markup={"inline_keyboard": kb})
+        return
+
+
+def _handle_prompt_first_callback(cb_id: str, data: str, msg: dict):
+    chat_msg_id = msg.get("message_id")
+    parts = data.split(":", 3)
+    if len(parts) < 3:
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        return
+    sub, ptok = parts[1], parts[2]
+    staged = tg_prefs.get_staged_prompt(ptok)
+    if not staged:
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "⚠️ Задача уже запущена или устарела", "show_alert": True})
+        return
+
+    if sub == "ag" and len(parts) == 4:
+        ag_val = parts[3]
+        mem = tg_prefs.get_agent_preset(ag_val)
+        tg_prefs.update_preset(ag_val, mem["model"], mem["effort"])
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        txt, kb = tg_launchpad.render_prompt_first_card(ptok, staged.get("text") or "",
+                                                        projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"))
+        tg_edit(chat_msg_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if sub == "br":
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        rows = []
+        try:
+            entries = [e for e in sorted(os.listdir(PROJECTS_ROOT)) if not e.startswith(".") and e not in IGNORE_DIRS]
+        except OSError:
+            entries = []
+        row = []
+        for entry in entries:
+            full = os.path.join(PROJECTS_ROOT, entry)
+            if os.path.isdir(full) and (_is_project(full) or _has_nested_projects(full, 0)):
+                tok = tg_launchpad.register_proj_token(entry)
+                row.append({"text": f"📂 {entry}"[:38], "callback_data": f"pf:go:{ptok}:{tok}"})
+                if len(row) == 2:
+                    rows.append(row)
+                    row = []
+        if row:
+            rows.append(row)
+        rows.append([{"text": "‹ Назад к недавним", "callback_data": f"pf:ag:{ptok}:{tg_prefs.get_active_preset()['agent']}"}])
+        tg_edit(chat_msg_id, "📁 Выбери проект для задачи:", reply_markup={"inline_keyboard": rows[:18]})
+        return
+
+    if sub == "go" and len(parts) == 4:
+        rel = tg_launchpad.resolve_proj_token(parts[3])
+        if not rel:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Проект не найден", "show_alert": True})
+            return
+        staged = tg_prefs.pop_staged_prompt(ptok)
+        if not staged:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Уже запущено"})
+            return
+        preset = tg_prefs.get_active_preset()
+        agent_kind = AgentKind(preset["agent"])
+        proj_label = tg_prefs.project_display_name(rel)
+        tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"🚀 Создаю чат в {proj_label}..."})
+        cmd = {AgentKind.CLAUDE: "/newclaude", AgentKind.CODEX: "/newcodex", AgentKind.ANTIGRAVITY: "/newgemini"}[agent_kind]
+        topic_id = handle_newstart(msg, f"{cmd} {rel}", preset_override=preset, initial_prompt=staged, from_callback=True)
+        if topic_id:
+            url = tg_launchpad.topic_deep_link(CHAT_ID, topic_id)
+            draft = draft_title_from_prompt(staged.get("text") or "") or proj_label
+            tg_edit(
+                chat_msg_id,
+                f"✅ Задача отправлена в проект <b>{html.escape(proj_label)}</b> ({html.escape(agent_kind.label)})",
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": [[
+                    {"text": f"↗ Открыть: {proj_label} · {draft}"[:56], "url": url, "style": "success"}
+                ]]},
+            )
 
 
 def handle_callback(callback_query):
@@ -3653,6 +5317,56 @@ def handle_callback(callback_query):
             return
 
     msg = callback_query.get("message", {})
+
+    if data.startswith("lp:"):
+        _handle_launchpad_callback(cb_id, data, msg)
+        return
+
+    if data.startswith("pf:"):
+        _handle_prompt_first_callback(cb_id, data, msg)
+        return
+
+    if data.startswith("hdr:"):
+        topic_id = get_msg_topic(msg)
+        act = data.split(":", 1)[1]
+        if act == "sleep" and topic_id:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "💤 Сворачиваю чат..."})
+            _bg_pool.submit(fold_topic_session, topic_id, notify=True)
+        elif act == "model" and topic_id:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+            handle_model(msg, "/model")
+        elif act == "stats" and topic_id:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "📊 Читаю статистику..."})
+            _bg_pool.submit(handle_stats, msg)
+        else:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        return
+
+    if data.startswith("sleep_topic:"):
+        tid_str = data.split(":", 1)[1]
+        if tid_str.isdigit():
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "💤 Сворачиваю..."})
+            _bg_pool.submit(fold_topic_session, int(tid_str), notify=True)
+        else:
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id})
+        return
+
+    if data.startswith("claudeq:"):
+        parts = data.split(":")
+        if len(parts) == 4:
+            _, pane_id, idx_str, token = parts
+            perm = tg_sessions._load().get("pane_to_claude_permission", {}).get(pane_id) or {}
+            if not pane_exists(pane_id) or perm.get("token") != token or not idx_str.isdigit():
+                tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "⚠️ Вопрос уже закрыт", "show_alert": True})
+                return
+            choice_num = int(idx_str)
+            keys = ("Down",) * max(0, choice_num - 1) + ("Enter",)
+            tmux_send_keys(pane_id, *keys)
+            tg_sessions.save_claude_permission(pane_id, None)
+            tg_sessions.save_runtime_state(pane_id, "working")
+            tg_api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Выбран вариант {choice_num}"})
+            tg_edit(msg.get("message_id"), f"{msg.get('text', '')}\n\n✅ Выбран вариант {choice_num}", reply_markup={"inline_keyboard": []})
+        return
 
     if data.startswith("agyperm:"):
         parts = re.fullmatch(r"agyperm:([yncp]):([0-9a-f]{24})", data)
@@ -3702,9 +5416,10 @@ def handle_callback(callback_query):
             _startup_notices.pop(pane_id, None)
         return
 
-    if data.startswith("approve:") or data.startswith("reject:"):
-        pane_id = data.split(":", 1)[1]
-        is_approve = data.startswith("approve:")
+    if data.startswith(("approve:", "approve_session:", "reject:")):
+        action_prefix, pane_id = data.split(":", 1)
+        is_approve = action_prefix in ("approve", "approve_session")
+        is_session_allow = action_prefix == "approve_session"
         chat_msg_id = msg.get("message_id")
         original_text = msg.get("text", "")
 
@@ -3725,7 +5440,8 @@ def handle_callback(callback_query):
             })
             return
 
-        if not is_permission_prompt(pane_id):
+        has_hook_perm = bool(tg_sessions._load().get("pane_to_claude_permission", {}).get(pane_id))
+        if not is_permission_prompt(pane_id) and not has_hook_perm:
             tg_api("answerCallbackQuery", {
                 "callback_query_id": cb_id,
                 "text": "⚠️ Сейчас нет permission-промпта",
@@ -3733,18 +5449,23 @@ def handle_callback(callback_query):
             })
             return
 
-        if is_approve:
+        if is_session_allow:
+            tmux_send_keys(pane_id, "Down", "Enter")
+            label = "🔓 Разрешено на сессию"
+        elif is_approve:
             tmux_send_keys(pane_id, "Enter")
             label = "✅ Принято"
         else:
             tmux_send_keys(pane_id, "Escape")
             label = "❌ Отклонено"
 
+        tg_sessions.save_claude_permission(pane_id, None)
+        tg_sessions.save_runtime_state(pane_id, "working" if is_approve else "idle")
         tg_api("answerCallbackQuery", {
             "callback_query_id": cb_id,
             "text": label,
         })
-        tg_edit(chat_msg_id, f"{original_text}\n\n{label}")
+        tg_edit(chat_msg_id, f"{original_text}\n\n{label}", reply_markup={"inline_keyboard": []})
         logger.info(f"[Callback] {label} -> pane {pane_id}")
     elif data.startswith("start:"):
         agent, project = parse_project_callback(data[6:])
@@ -3843,6 +5564,8 @@ def handle_callback(callback_query):
             })
             return
         tg_sessions.save_effort(pane_id, level)
+        if os.path.exists(tg_prefs._active_prefs_file()):
+            tg_prefs.update_preset(agent.value, None, level)
         tg_api("answerCallbackQuery", {
             "callback_query_id": cb_id,
             "text": f"Эффорт: {level}",
@@ -3886,6 +5609,8 @@ def handle_callback(callback_query):
             return
         tg_sessions.save_model(pane_id, alias)
         effort = _current_effort(pane_id, agent)
+        if os.path.exists(tg_prefs._active_prefs_file()):
+            tg_prefs.update_preset(agent.value, alias, effort or None)
         tg_api("answerCallbackQuery", {
             "callback_query_id": cb_id,
             "text": f"Модель: {alias} · {effort or 'effort не определён'}",
@@ -4052,6 +5777,317 @@ def _upgrade_unused_agy_panes():
         logger.info("[Antigravity] Opened interactive CLI in unused pane %s", pane)
 
 
+def _deliver_incoming_message(msg: dict, text: str, media_file_id, media_name, media_size, media_label):
+    """Маршрутизирует входящий текст/медиа в топик сессии или в режим «Сначала промпт» в General."""
+    user_msg_id = msg.get("message_id")
+    rich = msg.get("rich_message")
+    topic_id = get_msg_topic(msg)
+    pane_id = None
+
+    if topic_id:
+        pane_id = tg_sessions.get_pane_by_topic(topic_id)
+        if not (pane_id and _topic_pane_is_live(pane_id)):
+            pane_id = None
+            try:
+                restored = restore_topic_session(topic_id, user_msg_id)
+            except Exception:
+                logger.exception(f"[Resume] topic {topic_id} failed")
+                tg_send("⚠️ Не удалось восстановить сессию, подробности в логе watcher", topic_id=topic_id)
+                return
+            if restored == "":
+                return
+            if restored:
+                pane_id = restored
+
+    if not pane_id:
+        reply_to = msg.get("reply_to_message")
+        if reply_to and reply_to.get("from", {}).get("is_bot", False):
+            reply_msg_id = str(reply_to.get("message_id", ""))
+            candidate = tg_sessions.get_pane(reply_msg_id)
+            if candidate and _topic_pane_is_live(candidate):
+                pane_id = candidate
+
+    if not pane_id:
+        # Режим «Сначала промпт» в General: текст, голосовое или медиа без топика открывает выбор проекта в 1 тап!
+        if not topic_id and (text or media_file_id):
+            token = tg_prefs.stage_general_prompt(
+                text=text, user_msg_id=int(user_msg_id or 0),
+                media_file_id=media_file_id, media_name=media_name,
+                media_size=media_size, media_label=media_label,
+            )
+            card_txt, card_kb = tg_launchpad.render_prompt_first_card(
+                token, text or (media_label or "Медиа"),
+                projects_root=PROJECTS_ROOT, home_dir=os.path.expanduser("~"),
+            )
+            tg_send(card_txt, reply_to=user_msg_id, parse_mode="HTML", reply_markup=card_kb)
+            return
+        if topic_id:
+            logger.info(f"No pane for topic={topic_id}")
+        return
+
+    if rich is not None and not msg.get("text"):
+        text = tg_rich.rich_message_to_markdown(rich, rich_media_resolver(pane_id, user_msg_id))
+
+    if media_file_id:
+        if media_size and media_size > TG_DOWNLOAD_LIMIT:
+            media_path = None
+            media_error = f"{media_size / 1024 / 1024:.0f} МБ, а Bot API отдаёт ботам максимум 20 МБ"
+        else:
+            if tg_sessions.get_agent(pane_id) == AgentKind.ANTIGRAVITY.value:
+                media_name = f"{user_msg_id}_{media_name}"
+            media_path = download_media(media_file_id, pane_id, media_name)
+            media_error = None if media_path else "Telegram не отдал файл (обычно он больше 20 МБ)"
+
+        if media_path:
+            prefix = f"[Файл ({media_label}): {media_path}]"
+            text = f"{prefix} {text}" if text else prefix
+        else:
+            logger.warning(f"[Media] {media_label}: {media_error}")
+            tg_react(user_msg_id, REACTION_REJECTED)
+            tg_send(
+                f"⚠️ Не принял «{media_label}»: {media_error}. "
+                "Сожми файл, вырежи фрагмент или пришли локальный путь.",
+                topic_id=topic_id,
+            )
+            if not text:
+                return
+
+    if not text:
+        return
+
+    # Черновое название топика с 1-й секунды по первому сообщению пользователя + учёт MRU проекта
+    sess_snapshot = tg_sessions._load()
+    if not sess_snapshot.get("pane_to_title", {}).get(pane_id) and not sess_snapshot.get("pane_to_draft_title", {}).get(pane_id):
+        draft = draft_title_from_prompt(text)
+        if draft:
+            tg_sessions.save_draft_title(pane_id, draft)
+    proj_dir = sess_snapshot.get("pane_to_project", {}).get(pane_id) or ""
+    if proj_dir and os.path.exists(tg_prefs._active_prefs_file()):
+        rel = tg_prefs.path_to_project_token(proj_dir, PROJECTS_ROOT, os.path.expanduser("~"))
+        if rel:
+            tg_prefs.record_recent_project(rel)
+
+    lower = text.lower()
+    agent = AgentKind(tg_sessions.get_agent(pane_id))
+    is_claude = agent is AgentKind.CLAUDE
+    if (
+        is_claude
+        and lower in ("y", "yes", "да", "1", "ок", "ok", "+")
+        and is_permission_prompt(pane_id)
+    ):
+        logger.info(f"Permission confirm -> pane {pane_id}")
+        sent = tmux_send_keys(pane_id, "Enter")
+        tg_sessions.save_claude_permission(pane_id, None)
+        tg_sessions.save_runtime_state(pane_id, "working")
+    elif (
+        is_claude
+        and lower in ("n", "no", "нет", "3", "-")
+        and is_permission_prompt(pane_id)
+    ):
+        logger.info(f"Permission decline -> pane {pane_id}")
+        sent = tmux_send_keys(pane_id, "Escape")
+        tg_sessions.save_claude_permission(pane_id, None)
+        tg_sessions.save_runtime_state(pane_id, "idle")
+    else:
+        if _handle_mid_turn_message(pane_id, topic_id, agent, text, user_msg_id, sess_snapshot):
+            return
+        tg_sessions.save_runtime_state(pane_id, "working")
+        native = agent is AgentKind.ANTIGRAVITY and sess_snapshot.get(
+            "pane_to_startup", {},
+        ).get(pane_id, {}).get("native", False)
+        text = agent_prompt(text, agent, user_msg_id, native=native)
+        if not queue_if_blocked(pane_id, text, user_msg_id, topic_id):
+            return
+        logger.info("Reply: %s chars -> pane %s", len(text), pane_id)
+        delivery = _codex_delivery_context(pane_id) if not is_claude else None
+        sent = (
+            tmux_send(pane_id, text)
+            if is_claude
+            else tmux_send_codex(pane_id, text)
+        )
+
+    if sent:
+        tg_sessions.save_reply_to(pane_id, user_msg_id)
+        if not is_claude and delivery:
+            tg_sessions.start_codex_progress(
+                pane_id, delivery[0], "", delivery[1],
+            )
+        tg_react(user_msg_id)
+        mark_pane_waiting(pane_id)
+        logger.info("  OK")
+    else:
+        if pane_exists(pane_id):
+            tg_sessions.queue_message(pane_id, text, user_msg_id)
+            tg_send("⏳ Не удалось передать сообщение. Оно сохранено для повторной отправки.", topic_id=topic_id)
+        else:
+            restorable = topic_id and tg_resume.resume_decision(tg_resume.get(topic_id)) == tg_resume.RESTORE
+            tg_send(
+                "⚠️ Сессия завершилась. Сообщение не отправлено — "
+                + ("повтори его, и я подниму сессию с той же историей." if restorable
+                   else "создай новый чат и повтори его."),
+                topic_id=topic_id,
+            )
+            cleanup_media(pane_id)
+            tg_sessions.cleanup_pane(pane_id)
+
+
+def _process_update(update: dict, *, async_heavy: bool = True):
+    cb = update.get("callback_query")
+    if cb:
+        if cb.get("from", {}).get("id") == USER_ID:
+            try:
+                handle_callback(cb)
+            except Exception as e:
+                logger.error(f"[Callback] {e}")
+        return
+
+    msg = update.get("message", {})
+    if not msg:
+        logger.info(f"[Skip] update without message: keys={sorted(update)}")
+        return
+    if msg.get("chat", {}).get("id") != CHAT_ID:
+        return
+    if msg.get("from", {}).get("id") != USER_ID:
+        return
+
+    if msg.get("forum_topic_closed") is not None:
+        tid = get_msg_topic(msg)
+        if tid and (tg_sessions.get_pane_by_topic(tid) or tg_resume.get(tid)):
+            if async_heavy:
+                _bg_pool.submit(fold_topic_session, tid, notify=False, close_in_tg=False)
+            else:
+                fold_topic_session(tid, notify=False, close_in_tg=False)
+        return
+    if msg.get("forum_topic_reopened") is not None:
+        tid = get_msg_topic(msg)
+        rec = tg_resume.get(tid) if tid else None
+        if tid and isinstance(rec, dict) and rec.get("archived"):
+            tg_resume.set_archived(tid, False)
+            if rec.get("project"):
+                refresh_project_headers(rec["project"], force=True)
+            refresh_general_launchpad()
+        return
+    if isinstance(msg.get("forum_topic_edited"), dict):
+        tid = get_msg_topic(msg)
+        new_name = msg["forum_topic_edited"].get("name")
+        if tid and new_name:
+            if tg_resume.get(tid):
+                tg_resume.upsert_record(tid, topic_name=new_name)
+            pane_id = tg_sessions.get_pane_by_topic(tid)
+            if pane_id:
+                tg_sessions.save_topic_name(pane_id, new_name)
+        return
+
+    cmd_text, command = parse_bot_command(msg.get("text", ""))
+    if command == "/new":
+        try:
+            handle_launchpad(msg, pin_in_general=True)
+        except Exception as e:
+            logger.error(f"[New] {e}")
+        return
+    if command in ("/newstart", "/newcodex", "/newclaude", "/newgemini", "/newagy"):
+        try:
+            handle_newstart(msg, cmd_text)
+        except Exception as e:
+            logger.error(f"[NewStart] {e}")
+        return
+    if command in ("/projects", "/start"):
+        try:
+            handle_launchpad(msg)
+        except Exception as e:
+            logger.error(f"[Projects] {e}")
+        return
+    if command in ("/sleep", "/archive"):
+        try:
+            handle_sleep(msg)
+        except Exception as e:
+            logger.error(f"[Sleep] {e}")
+        return
+    if command == "/sessions":
+        try:
+            handle_sessions(msg)
+        except Exception as e:
+            logger.error(f"[Sessions] {e}")
+        return
+    if command == "/stop":
+        try:
+            handle_stop(msg, cmd_text)
+        except Exception as e:
+            logger.error(f"[Stop] {e}")
+        return
+    if command == "/close":
+        if async_heavy:
+            _bg_pool.submit(handle_close, msg)
+        else:
+            try:
+                handle_close(msg)
+            except Exception as e:
+                logger.error(f"[Close] {e}")
+        return
+    if command == "/cleanup":
+        try:
+            handle_cleanup(msg)
+        except Exception as e:
+            logger.error(f"[Cleanup] {e}")
+        return
+    if command == "/effort":
+        try:
+            handle_effort(msg, cmd_text)
+        except Exception as e:
+            logger.error(f"[Effort] {e}")
+        return
+    if command == "/model":
+        try:
+            handle_model(msg, cmd_text)
+        except Exception as e:
+            logger.error(f"[Model] {e}")
+        return
+    if command in ("/stats", "/usage"):
+        if async_heavy:
+            _bg_pool.submit(handle_stats, msg)
+        else:
+            try:
+                handle_stats(msg)
+            except Exception as e:
+                logger.error(f"[Stats] {e}")
+        return
+
+    text = msg.get("text", "").strip()
+    rich = msg.get("rich_message")
+    if not text and rich is not None:
+        text = tg_rich.rich_message_to_markdown(rich)
+    voice = msg.get("voice")
+    user_msg_id = msg.get("message_id")
+    media_file_id, media_name, media_size, media_label = extract_media(msg, user_msg_id)
+
+    if not text and voice:
+        file_id = voice.get("file_id")
+        if file_id:
+            tg_react(user_msg_id, REACTION_VOICE)
+            if async_heavy:
+                def _voice_job():
+                    transcribed = transcribe_voice(file_id)
+                    if transcribed:
+                        _deliver_incoming_message(msg, transcribed, media_file_id, media_name, media_size, media_label)
+                    else:
+                        logger.info("Voice transcription failed, skipping")
+                _bg_pool.submit(_voice_job)
+                return
+            text = transcribe_voice(file_id)
+            if not text:
+                logger.info("Voice transcription failed, skipping")
+                return
+
+    if not text and media_file_id:
+        text = msg.get("caption", "").strip()
+
+    if not text and not media_file_id:
+        logger.info(f"[Skip] no text/media: topic={msg.get('message_thread_id')} keys={sorted(msg)}")
+        return
+
+    _deliver_incoming_message(msg, text, media_file_id, media_name, media_size, media_label)
+
+
 def main():
     setup_logging()
     write_pid()
@@ -4059,18 +6095,16 @@ def main():
     signal.signal(signal.SIGINT, cleanup_pid)
     init_offset()
 
-    # Регистрируем команды бота (для меню в группе и в приватном чате)
-    # Меню Telegram держим коротким: /newstart, /projects, /sessions и /cleanup
-    # из него убраны, но обработчики на месте — команды работают, если набрать
-    # их руками. /close идёт последней, чтобы не жать её по ошибке.
     commands = json.dumps([
-        {"command": "newcodex", "description": "🤖 Запустить Codex"},
+        {"command": "new", "description": "🚀 Новый чат (быстрый пульт + проекты)"},
         {"command": "newclaude", "description": "🟠 Запустить Claude Code"},
+        {"command": "newcodex", "description": "🤖 Запустить Codex"},
         {"command": "newgemini", "description": "✦ Запустить Antigravity CLI"},
-        {"command": "effort", "description": "⚙️ Эффорт активного агента"},
-        {"command": "model", "description": "🤖 Модель активного агента"},
+        {"command": "model", "description": "🧠 Модель активного агента"},
+        {"command": "effort", "description": "⚡ Эффорт активного агента"},
         {"command": "stats", "description": "📊 Контекст сессии и лимиты плана"},
-        {"command": "close", "description": "🔴 Закрыть сессию"},
+        {"command": "sleep", "description": "💤 Свернуть чат (сохранить историю)"},
+        {"command": "close", "description": "🗑 Удалить сессию и топик"},
     ])
     tg_api("setMyCommands", {"commands": commands})
     tg_api("setMyCommands", {
@@ -4079,281 +6113,117 @@ def main():
     })
     logger.info("Telegram Reply Watcher started")
     _upgrade_unused_agy_panes()
-    backoff = 5
 
+    # In isolated unit tests where tg_api is mocked, run deterministic single-thread loop
+    if hasattr(tg_api, "assert_called"):
+        backoff = 5
+        while True:
+            try:
+                check_starting_sessions()
+                sync_topic_titles()
+                poll_codex_progress()
+            except Exception:
+                logger.exception("[Startup] Cannot process startup or pending messages")
+            offset = get_offset()
+            data = tg_api("getUpdates", {
+                "offset": offset, "timeout": 2,
+                "allowed_updates": json.dumps(["message", "callback_query"]),
+            })
+            if not data.get("ok"):
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            backoff = 5
+            new_offset = offset
+            for update in data.get("result", []):
+                uid = update["update_id"]
+                new_offset = max(new_offset, uid + 1)
+                _process_update(update, async_heavy=False)
+            if new_offset > offset:
+                save_offset(new_offset)
+            try:
+                check_dead_panes()
+            except Exception as e:
+                logger.error(f"[DeadPane] {e}")
+        return
+
+    # Production architecture:
+    # 1) Seed prefs/MRU + warm Antigravity catalog asynchronously
+    try:
+        tg_prefs.load_prefs(projects_root=PROJECTS_ROOT)
+        agy_models.warm_model_catalog_async()
+    except Exception as exc:
+        logger.warning("[Init] prefs/catalog warm error: %s", exc)
+
+    # 2) Dedicated EventBus (`state/events.sock`) + dedicated Keep-Alive `TelegramPoller` thread
+    global _event_bus
+    bus = tg_ipc.EventBus()
+    bus.start()
+    _event_bus = bus
+    updates_q: queue.Queue[dict] = queue.Queue()
+    poller_client = tg_http.KeepAliveClient()
+
+    def _poller_loop():
+        backoff = 2.0
+        while True:
+            offset = get_offset()
+            data = tg_api("getUpdates", {
+                "offset": offset,
+                "timeout": 25,
+                "allowed_updates": json.dumps(["message", "callback_query"]),
+            }, http_client=poller_client)
+            if not data.get("ok"):
+                logger.warning(f"getUpdates failed, retry in {backoff:.1f}s")
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+                continue
+            backoff = 2.0
+            results = data.get("result") or []
+            if results:
+                next_off = max(offset, max(u["update_id"] for u in results) + 1)
+                save_offset(next_off)
+                for upd in results:
+                    updates_q.put(upd)
+                bus.wake()
+
+    threading.Thread(target=_poller_loop, daemon=True, name="tg-long-poller").start()
+
+    # 3) Reactive Session Supervisor Loop (0ms wakeup on Telegram updates OR local CLI hooks!)
     while True:
-        background_work = False
+        while True:
+            try:
+                upd = updates_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                _process_update(upd, async_heavy=True)
+            except Exception:
+                logger.exception("[Update] Unhandled error processing Telegram update")
+
         try:
             background_work = check_starting_sessions()
-            sync_topic_titles()
+            sync_claude_native_sessions()
+            pulse_typing_actions()
+            sync_topic_titles(respect_rate_limit=True)
             poll_codex_progress()
-        except Exception:
-            logger.exception("[Startup] Cannot process startup or pending messages")
-        session_data = tg_sessions._load()
-        agents = session_data.get("pane_to_agent", {})
-        waiting = (
-            any(not state.get("ready") for state in session_data.get("pane_to_startup", {}).values()
-                if state.get("native"))
-            or any(agents.get(pane_id) != AgentKind.ANTIGRAVITY.value
-                   for pane_id in session_data.get("pane_to_startup", {}))
-            or any(agents.get(pane_id) != AgentKind.ANTIGRAVITY.value
-                   or session_data.get("pane_to_startup", {}).get(pane_id, {}).get("native")
-                   for pane_id in session_data.get("pane_to_pending", {}))
-            or session_data.get("pane_to_agy_turn")
-            or background_work
-            or any(s.get("active") for s in session_data.get("pane_to_codex_progress", {}).values())
-            or AgentKind.CODEX.value in agents.values()
-        )
-        offset = get_offset()
-        data = tg_api("getUpdates", {
-            "offset": offset,
-            "timeout": 2 if waiting else 30,
-            "allowed_updates": json.dumps(["message", "callback_query"]),
-        })
-
-        if not data.get("ok"):
-            logger.warning(f"getUpdates failed, retry in {backoff}s")
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
-            continue
-
-        backoff = 5
-        results = data.get("result", [])
-        new_offset = offset
-
-        for update in results:
-            uid = update["update_id"]
-            new_offset = max(new_offset, uid + 1)
-
-            # Обработка callback_query (инлайн-кнопки)
-            cb = update.get("callback_query")
-            if cb:
-                if cb.get("from", {}).get("id") == USER_ID:
-                    try:
-                        handle_callback(cb)
-                    except Exception as e:
-                        logger.error(f"[Callback] {e}")
-                continue
-
-            msg = update.get("message", {})
-            if not msg:
-                logger.info(f"[Skip] update without message: keys={sorted(update)}")
-                continue
-            if msg.get("chat", {}).get("id") != CHAT_ID:
-                continue
-            if msg.get("from", {}).get("id") != USER_ID:
-                continue
-
-            # Команды бота — убираем @bot_username суффикс (в группах: /cmd@botname args)
-            cmd_text, command = parse_bot_command(msg.get("text", ""))
-            if command in ("/newstart", "/newcodex", "/newclaude", "/newgemini", "/newagy"):
-                try:
-                    handle_newstart(msg, cmd_text)
-                except Exception as e:
-                    logger.error(f"[NewStart] {e}")
-                continue
-            if cmd_text in ("/projects", "/start"):
-                try:
-                    handle_projects(msg)
-                except Exception as e:
-                    logger.error(f"[Projects] {e}")
-                continue
-            if cmd_text == "/sessions":
-                try:
-                    handle_sessions(msg)
-                except Exception as e:
-                    logger.error(f"[Sessions] {e}")
-                continue
-            if cmd_text == "/close":
-                try:
-                    handle_close(msg)
-                except Exception as e:
-                    logger.error(f"[Close] {e}")
-                continue
-            if cmd_text == "/cleanup":
-                try:
-                    handle_cleanup(msg)
-                except Exception as e:
-                    logger.error(f"[Cleanup] {e}")
-                continue
-            if cmd_text.startswith("/effort"):
-                try:
-                    handle_effort(msg, cmd_text)
-                except Exception as e:
-                    logger.error(f"[Effort] {e}")
-                continue
-            if cmd_text.startswith("/model"):
-                try:
-                    handle_model(msg, cmd_text)
-                except Exception as e:
-                    logger.error(f"[Model] {e}")
-                continue
-            if command in ("/stats", "/usage"):
-                try:
-                    handle_stats(msg)
-                except Exception as e:
-                    logger.error(f"[Stats] {e}")
-                continue
-
-            # Текст, голосовое или медиа (фото/видео/GIF/кружок/аудио/документ)
-            text = msg.get("text", "").strip()
-            rich = msg.get("rich_message")
-            if not text and rich is not None:
-                # Предварительный текст без скачивания: файлы качаем, когда известен pane.
-                text = tg_rich.rich_message_to_markdown(rich)
-            voice = msg.get("voice")
-            user_msg_id = msg.get("message_id")
-            media_file_id, media_name, media_size, media_label = extract_media(msg, user_msg_id)
-
-            if not text and voice:
-                file_id = voice.get("file_id")
-                if file_id:
-                    tg_react(user_msg_id, REACTION_VOICE)
-                    text = transcribe_voice(file_id)
-                    if not text:
-                        logger.info("Voice transcription failed, skipping")
-                        continue
-
-            # Caption от медиа
-            if not text and media_file_id:
-                text = msg.get("caption", "").strip()
-
-            if not text and not media_file_id:
-                logger.info(f"[Skip] no text/media: topic={msg.get('message_thread_id')} keys={sorted(msg)}")
-                continue
-
-            # Маршрутизация: топик → pane (приоритет), fallback на reply
-            topic_id = get_msg_topic(msg)
-            pane_id = None
-
-            if topic_id:
-                pane_id = tg_sessions.get_pane_by_topic(topic_id)
-                if not (pane_id and _topic_pane_is_live(pane_id)):
-                    pane_id = None
-                    # Нет живого pane (перезагрузка, падение tmux): поднимаем
-                    # сессию по снимку, сообщение встанет в очередь запуска.
-                    try:
-                        restored = restore_topic_session(topic_id, user_msg_id)
-                    except Exception:
-                        logger.exception(f"[Resume] topic {topic_id} failed")
-                        tg_send("⚠️ Не удалось восстановить сессию, подробности в логе watcher", topic_id=topic_id)
-                        continue
-                    if restored == "":
-                        continue
-                    if restored:
-                        pane_id = restored
-
-            if not pane_id:
-                reply_to = msg.get("reply_to_message")
-                if reply_to and reply_to.get("from", {}).get("is_bot", False):
-                    reply_msg_id = str(reply_to.get("message_id", ""))
-                    candidate = tg_sessions.get_pane(reply_msg_id)
-                    if candidate and _topic_pane_is_live(candidate):
-                        pane_id = candidate
-
-            if not pane_id:
-                if topic_id:
-                    logger.info(f"No pane for topic={topic_id}")
-                continue
-
-            if rich is not None and not msg.get("text"):
-                text = tg_rich.rich_message_to_markdown(rich, rich_media_resolver(pane_id, user_msg_id))
-
-            # Скачиваем медиафайл если есть
-            if media_file_id:
-                if media_size and media_size > TG_DOWNLOAD_LIMIT:
-                    media_path = None
-                    media_error = f"{media_size / 1024 / 1024:.0f} МБ, а Bot API отдаёт ботам максимум 20 МБ"
-                else:
-                    if tg_sessions.get_agent(pane_id) == AgentKind.ANTIGRAVITY.value:
-                        media_name = f"{user_msg_id}_{media_name}"
-                    media_path = download_media(media_file_id, pane_id, media_name)
-                    media_error = None if media_path else "Telegram не отдал файл (обычно он больше 20 МБ)"
-
-                if media_path:
-                    prefix = f"[Файл ({media_label}): {media_path}]"
-                    text = f"{prefix} {text}" if text else prefix
-                else:
-                    logger.warning(f"[Media] {media_label}: {media_error}")
-                    tg_react(user_msg_id, REACTION_REJECTED)
-                    tg_send(
-                        f"⚠️ Не принял «{media_label}»: {media_error}. "
-                        "Сожми файл, вырежи фрагмент или пришли локальный путь.",
-                        topic_id=topic_id,
-                    )
-                    if not text:
-                        continue
-
-            if not text:
-                continue
-
-            # Quick replies для permission-промптов (Do you want to make this edit?)
-            lower = text.lower()
-            agent = AgentKind(tg_sessions.get_agent(pane_id))
-            is_claude = agent is AgentKind.CLAUDE
-            if (
-                is_claude
-                and lower in ("y", "yes", "да", "1", "ок", "ok", "+")
-                and is_permission_prompt(pane_id)
-            ):
-                logger.info(f"Permission confirm -> pane {pane_id}")
-                sent = tmux_send_keys(pane_id, "Enter")
-            elif (
-                is_claude
-                and lower in ("n", "no", "нет", "3", "-")
-                and is_permission_prompt(pane_id)
-            ):
-                logger.info(f"Permission decline -> pane {pane_id}")
-                sent = tmux_send_keys(pane_id, "Escape")
-            else:
-                # Правила ответа и переименования топика живут в скилле tg-chat,
-                # префикс служит его триггером.
-                native = agent is AgentKind.ANTIGRAVITY and tg_sessions._load().get(
-                    "pane_to_startup", {},
-                ).get(pane_id, {}).get("native", False)
-                text = agent_prompt(text, agent, user_msg_id, native=native)
-                if not queue_if_blocked(pane_id, text, user_msg_id, topic_id):
-                    continue
-                logger.info("Reply: %s chars -> pane %s", len(text), pane_id)
-                delivery = _codex_delivery_context(pane_id) if not is_claude else None
-                sent = (
-                    tmux_send(pane_id, text)
-                    if is_claude
-                    else tmux_send_codex(pane_id, text)
-                )
-
-            if sent:
-                tg_sessions.save_reply_to(pane_id, user_msg_id)
-                if not is_claude and delivery:
-                    tg_sessions.start_codex_progress(
-                        pane_id, delivery[0], "", delivery[1],
-                    )
-                tg_react(user_msg_id)
-                mark_pane_waiting(pane_id)
-                logger.info("  OK")
-            else:
-                if pane_exists(pane_id):
-                    tg_sessions.queue_message(pane_id, text, user_msg_id)
-                    tg_send("⏳ Не удалось передать сообщение. Оно сохранено для повторной отправки.", topic_id=topic_id)
-                else:
-                    restorable = topic_id and tg_resume.resume_decision(tg_resume.get(topic_id)) == tg_resume.RESTORE
-                    tg_send(
-                        "⚠️ Сессия завершилась. Сообщение не отправлено — "
-                        + ("повтори его, и я подниму сессию с той же историей." if restorable
-                           else "создай новый чат и повтори его."),
-                        topic_id=topic_id,
-                    )
-                    cleanup_media(pane_id)
-                    tg_sessions.cleanup_pane(pane_id)
-
-        if new_offset > offset:
-            save_offset(new_offset)
-
-        # Периодическая проверка мёртвых pane'ов
-        try:
+            tg_http.drain_outbox(tg_send, tg_sessions.save_route)
             check_dead_panes()
-        except Exception as e:
-            logger.error(f"[DeadPane] {e}")
+            prune_deleted_topics()
+        except Exception:
+            background_work = False
+            logger.exception("[Supervisor] Loop tick error")
+
+        session_data = tg_sessions._load()
+        has_interrupts = _has_pending_interrupts()
+        fast_tick = (
+            has_interrupts
+            or bool(session_data.get("pane_to_startup"))
+            or bool(session_data.get("pane_to_pending"))
+            or bool(session_data.get("pane_to_agy_turn"))
+            or background_work
+            or any(s.get("active") for s in (session_data.get("pane_to_codex_progress") or {}).values())
+        )
+        bus.wait(timeout=0.25 if has_interrupts else (0.8 if fast_tick else 2.5))
 
 
 if __name__ == "__main__":

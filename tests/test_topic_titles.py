@@ -42,7 +42,7 @@ class TopicTitleTests(unittest.TestCase):
         watcher.sync_topic_titles()
         api.assert_called_once_with('editForumTopic', {
             'chat_id': watcher.CHAT_ID, 'message_thread_id': 42,
-            'name': '🚀 Codex · projects · Рефакторинг tg-integration',
+            'name': '⚪ Codex · projects · Рефакторинг tg-integration',
         })
 
     @patch.object(watcher, 'tg_api', side_effect=[{'ok': False}, {'ok': True}])
@@ -59,7 +59,7 @@ class TopicTitleTests(unittest.TestCase):
         import tg_topic_title
         name = tg_topic_title.format_topic_name('claude', 'проект' * 40, '🦊' * 100)
         self.assertLessEqual(len(name.encode('utf-16-le')) // 2, 128)
-        self.assertTrue(name.startswith('🚀 Claude Code · '))
+        self.assertTrue(name.startswith('⚪ Claude · '))
 
     def test_topic_name_respects_limit_with_a_model(self):
         import tg_topic_title
@@ -67,7 +67,7 @@ class TopicTitleTests(unittest.TestCase):
             'claude', 'проект' * 40, '🦊' * 100, 'Opus 5 (1M context)',
         )
         self.assertLessEqual(len(name.encode('utf-16-le')) // 2, 128)
-        self.assertTrue(name.startswith('🚀 Opus 5 · '))
+        self.assertTrue(name.startswith('⚪ Op5 · '))
 
     def test_sync_uses_the_session_model_instead_of_the_agent_kind(self):
         import tg_topic_title
@@ -78,7 +78,7 @@ class TopicTitleTests(unittest.TestCase):
             watcher.sync_topic_titles()
         self.assertEqual(
             api.call_args[0][1]['name'],
-            '🚀 gpt-5.6-sol · projects · Разбор лимитов',
+            '⚪ 5.6-sol · projects · Разбор лимитов',
         )
 
     def test_sync_names_a_topic_before_the_agent_picks_a_title(self):
@@ -87,7 +87,7 @@ class TopicTitleTests(unittest.TestCase):
         tg_sessions.save_model('%1', 'Opus 5 (1M context)')
         with patch.object(watcher, 'tg_api', return_value={'ok': True}) as api:
             watcher.sync_topic_titles()
-        self.assertEqual(api.call_args[0][1]['name'], '🚀 Opus 5 · projects')
+        self.assertEqual(api.call_args[0][1]['name'], '⚪ Op5 · projects')
 
     def test_sync_skips_topics_of_dead_panes(self):
         import tg_topic_title
@@ -103,41 +103,50 @@ class TopicTitleTests(unittest.TestCase):
         tg_topic_title.set_title('%1', 'Название')
         tg_sessions.save_project('%1', '/tmp/demo')
         tg_sessions.cleanup_pane('%1')
-        self.assertNotIn('%1', tg_sessions._load()['pane_to_title'])
-        self.assertNotIn('%1', tg_sessions._load()['pane_to_project'])
+        self.assertNotIn('%1', tg_sessions._load().get('pane_to_title', {}))
+        self.assertNotIn('%1', tg_sessions._load().get('pane_to_project', {}))
 
 
 class ModelLabelTests(unittest.TestCase):
-    def test_display_name_loses_the_context_parenthetical(self):
+    def test_display_name_is_compacted_cleanly(self):
         import tg_topic_title
-        self.assertEqual(
-            tg_topic_title.model_label('Opus 5 (1M context)'), 'Opus 5',
-        )
-        self.assertEqual(tg_topic_title.model_label('Fable 5.1'), 'Fable 5.1')
+        self.assertEqual(tg_topic_title.model_label('Opus 5 (1M context)'), 'Op5')
+        self.assertEqual(tg_topic_title.model_label('Opus 5.5'), 'Op5.5')
+        self.assertEqual(tg_topic_title.model_label('Fable 5.1'), 'Fab5.1')
+        self.assertEqual(tg_topic_title.model_label('Gemini 4 Carbon (High)'), 'G4C')
+        self.assertEqual(tg_topic_title.model_label('Gemini 4 Neon (XHigh)'), 'G4N')
+        self.assertEqual(tg_topic_title.model_label('Orchestrator (Carbon)'), 'Orch·C')
+        self.assertEqual(tg_topic_title.model_label('Orchestrator (Neon)'), 'Orch·N')
 
-    def test_lowercase_alias_from_model_command_is_capitalised(self):
+    def test_lowercase_alias_from_model_command_is_compacted(self):
         import tg_topic_title
         for alias, expected in (
-            ('opus', 'Opus'), ('sonnet', 'Sonnet'),
-            ('haiku', 'Haiku'), ('fable', 'Fable'),
+            ('opus', 'Opus'), ('sonnet', 'Son'),
+            ('haiku', 'Hai'), ('fable', 'Fab'),
         ):
             self.assertEqual(tg_topic_title.model_label(alias), expected)
 
-    def test_codex_model_name_is_kept_as_is(self):
+    def test_codex_model_name_drops_redundant_gpt_prefix(self):
+        import tg_topic_title
+        self.assertEqual(tg_topic_title.model_label('gpt-5.6-sol'), '5.6-sol')
+        self.assertEqual(tg_topic_title.model_label('gpt-6.2-sol'), '6.2-sol')
+
+    def test_project_name_is_always_kept_in_full(self):
         import tg_topic_title
         self.assertEqual(
-            tg_topic_title.model_label('gpt-5.6-sol'), 'gpt-5.6-sol',
+            tg_topic_title.format_topic_name('antigravity', 'halal-vpn', 'Вынос Rust-ядра', 'Gemini 4 Carbon (High)', status='working'),
+            '🟡 G4C · halal-vpn · Вынос Rust-ядра',
         )
 
     def test_empty_parts_do_not_leave_a_dangling_separator(self):
         import tg_topic_title
         self.assertEqual(
             tg_topic_title.format_topic_name('claude', '', '', ''),
-            '🚀 Claude Code',
+            '⚪ Claude',
         )
         self.assertEqual(
             tg_topic_title.format_topic_name('codex', '', 'Тема', 'gpt-5.6-sol'),
-            '🚀 gpt-5.6-sol · Тема',
+            '⚪ 5.6-sol · Тема',
         )
 
     def test_unknown_or_default_model_falls_back_to_the_agent_label(self):
@@ -146,5 +155,5 @@ class ModelLabelTests(unittest.TestCase):
             self.assertEqual(tg_topic_title.model_label(model), '')
             self.assertEqual(
                 tg_topic_title.format_topic_name('codex', 'projects', 'Тема', model),
-                '🚀 Codex · projects · Тема',
+                '⚪ Codex · projects · Тема',
             )

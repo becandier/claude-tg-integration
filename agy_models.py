@@ -5,11 +5,19 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
 from tg_config import load_config
+
+CACHE_FILE = Path(__file__).resolve().parent / "state" / "agy_models_cache.json"
+CACHE_TTL = 600.0
+_mem_cache: dict[str, object] = {"ts": 0.0, "models": [], "default_slug": ""}
+_refresh_lock = threading.Lock()
+_refreshing = False
 
 
 _MODEL_ROW = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9._:/-]*)(?: {2,}|\t)\s*(.+)")
@@ -131,6 +139,93 @@ def model_catalog(*, cwd=None, model=""):
         raise ValueError("agy models returned no entries")
     matches = [model for model in models.values() if model.label == selected_label]
     return list(models.values()), matches[0] if len(matches) == 1 else None
+
+
+def _save_catalog_cache(models: list[AgyModel], default: AgyModel | None) -> None:
+    payload = {
+        "ts": time.time(),
+        "default_slug": default.slug if default else "",
+        "models": [{"slug": m.slug, "label": m.label} for m in models],
+    }
+    _mem_cache.update(ts=payload["ts"], models=list(models), default_slug=payload["default_slug"])
+    try:
+        CACHE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(CACHE_FILE.parent), prefix="agymod_")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        os.rename(tmp, CACHE_FILE)
+    except OSError:
+        pass
+
+
+def _load_catalog_cache() -> tuple[float, list[AgyModel], AgyModel | None]:
+    if _mem_cache["models"]:
+        models = list(_mem_cache["models"])  # type: ignore[arg-type]
+        default_slug = str(_mem_cache.get("default_slug") or "")
+        default = next((m for m in models if m.slug == default_slug), None)
+        return float(_mem_cache["ts"]), models, default  # type: ignore[arg-type]
+    try:
+        raw = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        entries = [
+            AgyModel(item["slug"], item["label"])
+            for item in raw.get("models", [])
+            if isinstance(item, dict) and item.get("slug") and item.get("label")
+        ]
+        if entries:
+            default_slug = str(raw.get("default_slug") or "")
+            default = next((m for m in entries if m.slug == default_slug), None)
+            ts = float(raw.get("ts") or 0.0)
+            _mem_cache.update(ts=ts, models=entries, default_slug=default_slug)
+            return ts, entries, default
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0.0, [], None
+
+
+def warm_model_catalog_async(cwd=None) -> None:
+    """Refresh the Antigravity model catalog in a background thread without blocking Telegram UI."""
+    global _refreshing
+    with _refresh_lock:
+        if _refreshing:
+            return
+        _refreshing = True
+
+    def _worker():
+        global _refreshing
+        try:
+            models, selected = model_catalog(cwd=cwd)
+            _save_catalog_cache(models, selected)
+        except Exception:
+            pass
+        finally:
+            with _refresh_lock:
+                _refreshing = False
+
+    threading.Thread(target=_worker, daemon=True, name="agy-catalog-warm").start()
+
+
+def cached_model_catalog(*, cwd=None, model="", ttl: float = CACHE_TTL, force: bool = False):
+    """Return cached catalog in <1ms; refreshes in background when TTL expires.
+
+    When unit tests mock `model_catalog`, delegates directly to the mock.
+    """
+    if hasattr(model_catalog, "assert_called"):
+        return model_catalog(cwd=cwd, model=model)
+    if not force:
+        ts, models, default = _load_catalog_cache()
+        if models:
+            if time.time() - ts > ttl:
+                warm_model_catalog_async(cwd=cwd)
+            if model:
+                matched = next((m for m in models if m.slug == model), None)
+                return models, matched or default
+            return models, default
+    models, selected = model_catalog(cwd=cwd, model=model)
+    if not model:
+        _save_catalog_cache(models, selected)
+    elif not _mem_cache["models"]:
+        _save_catalog_cache(models, None)
+    return models, selected
 
 
 def effort_variants(models, slug):

@@ -117,7 +117,7 @@ class TopicNotModifiedTests(unittest.TestCase):
             state["pane_to_topic_name"] = dict(saved)
             watcher.sync_topic_titles()
         self.assertEqual(api.call_count, 1)
-        self.assertEqual(saved["%1"], "🚀 Opus 5 · projects · Тема")
+        self.assertEqual(saved["%1"], "⚪ Op5 · projects · Тема")
 
     def test_unchanged_name_costs_no_tmux_or_telegram_call(self):
         """Цикл watcher-а крутится раз в пару секунд, пока сессия стартует."""
@@ -127,7 +127,7 @@ class TopicNotModifiedTests(unittest.TestCase):
             "pane_to_model": {"%1": "Opus 5 (1M context)"},
             "pane_to_agent": {"%1": "claude"},
             "pane_to_title": {"%1": "Тема"},
-            "pane_to_topic_name": {"%1": "🚀 Opus 5 · projects · Тема"},
+            "pane_to_topic_name": {"%1": "⚪ Op5 · projects · Тема"},
         }
         with patch.object(watcher.tg_sessions, "_load", return_value=state), \
                 patch.object(watcher, "pane_exists") as pane_exists, \

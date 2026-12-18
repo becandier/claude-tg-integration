@@ -6,8 +6,10 @@ import os
 import re
 import sys
 
+import tg_ipc
 import tg_sessions
 import tg_stats
+import tg_topic_title
 
 
 PROMPT_MARKER = "[TG | ~/.claude/tg-integration]"
@@ -30,11 +32,20 @@ def mark_prompt_accepted(payload, pane_id=None):
     if not tg_sessions.get_topic(pane_id):
         return False
     session_id = payload.get("session_id", "")
-    path = tg_stats.find_codex_rollout(session_id)
+    path = payload.get("transcript_path") or ""
+    if not path or not os.path.isfile(path):
+        path = tg_stats.find_codex_rollout(session_id)
     if not path:
         return False
     offset = os.path.getsize(path)
-    tg_sessions.start_codex_progress(pane_id, session_id, payload.get("turn_id", ""), offset)
+    tg_sessions.start_codex_progress(pane_id, session_id, payload.get("turn_id", ""), offset, rollout_path=path)
+    tg_sessions.save_runtime_state(pane_id, "working")
+    data = tg_sessions._load()
+    if not data.get("pane_to_title", {}).get(pane_id) and not data.get("pane_to_draft_title", {}).get(pane_id):
+        draft = tg_topic_title.draft_title_from_prompt(payload.get("prompt", ""))
+        if draft:
+            tg_sessions.save_draft_title(pane_id, draft)
+    tg_ipc.notify_watcher("codex_submit", pane_id=pane_id)
     return True
 
 

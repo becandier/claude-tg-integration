@@ -38,6 +38,7 @@ class LaunchSpec:
     resume_session_id: str = ""
     claude_launcher: str = ""
     status_session: str = ""
+    claude_settings: str = ""
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,7 @@ class PickerOption:
 
 _SAFE_SESSION_RE = re.compile(r"^(?:claude|codex|antigravity)-[a-zA-Z0-9_-]+$")
 _SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$")
-_CODEX_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+_CODEX_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 # Значения флага `claude --effort` (claude --help); ultracode флагом не задаётся.
 _CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _RESUME_ID_RE = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
@@ -149,6 +150,36 @@ def terminal_effort(output: str, agent: AgentKind) -> str:
         if match:
             return match.group(1)
     return ""
+
+
+_DIALOG_MARKERS_RE = re.compile(
+    r"enter to confirm|enter to proceed|do you want to|select model|"
+    r"↑/↓ navigate|enter select|update available|approaching rate limits|"
+    r"do you trust the contents|accessing workspace:",
+    re.I,
+)
+
+
+def terminal_working(output: str, agent: AgentKind) -> bool:
+    """Return True when Claude/Codex is actively running a turn and not showing a dialog."""
+    if not output:
+        return False
+    lines = [line for line in output.splitlines() if line.strip()]
+    if not lines:
+        return False
+    tail_window = "\n".join(lines[-15:])
+    if _DIALOG_MARKERS_RE.search(tail_window):
+        return False
+    if agent is AgentKind.CODEX and (
+        parse_codex_update_picker(output) or parse_codex_rate_limit_picker(output)
+    ):
+        return False
+    recent = "\n".join(lines[-6:])
+    if agent is AgentKind.CLAUDE:
+        return bool(re.search(r"esc to interrupt", recent, re.I))
+    if agent is AgentKind.CODEX:
+        return bool(re.search(r"esc to interrupt|Working \(", recent, re.I))
+    return False
 
 
 def terminal_ready(output: str, agent: AgentKind, *, allow_working: bool = False) -> bool:
@@ -335,12 +366,15 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
         if not binary:
             raise ValueError("CLI не найден: agy")
         status_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_agy_status.py")
-        settings = {"statusLine": {
-            "type": "command",
-            "command": shlex.join([sys.executable, status_script, spec.status_session or spec.session_name]),
-            "enabled": True,
-            "stack_with_default": True,
-        }}
+        settings = {
+            "showFeedbackSurvey": False,
+            "statusLine": {
+                "type": "command",
+                "command": shlex.join([sys.executable, status_script, spec.status_session or spec.session_name]),
+                "enabled": True,
+                "stack_with_default": True,
+            },
+        }
         agy_argv = [binary, "--settings", json.dumps(settings), "--dangerously-skip-permissions"]
         if spec.resume_session_id:
             agy_argv += ["--conversation", spec.resume_session_id]
@@ -358,6 +392,8 @@ def build_launch_argv(spec: LaunchSpec) -> list[str]:
         ):
             raise ValueError("CLAUDE_LAUNCHER должен указывать на исполняемый файл по абсолютному пути")
         claude_argv = [spec.claude_launcher or "claude", "--dangerously-skip-permissions"]
+        if spec.claude_settings:
+            claude_argv += ["--settings", spec.claude_settings]
         if spec.resume_session_id:
             claude_argv += ["--resume", spec.resume_session_id]
         if spec.model:

@@ -17,6 +17,7 @@ import glob
 import json
 import os
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -385,9 +386,22 @@ def parse_codex_status(output: str) -> SessionStats:
 # ---------------------------------------------------------------------------
 
 def find_codex_rollout(session_id: str, codex_home: str = CODEX_HOME) -> str:
-    """Путь к rollout-журналу сессии Codex или пустая строка."""
+    """Путь к rollout-журналу сессии Codex (сначала мгновенный индекс state_5.sqlite, фолбэк на glob)."""
     if not session_id or not _SESSION_ID_RE.match(session_id):
         return ""
+    db_path = os.path.join(codex_home, "state_5.sqlite")
+    if os.path.isfile(db_path):
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            row = conn.execute("SELECT rollout_path FROM threads WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+            if row and isinstance(row[0], str) and os.path.isfile(row[0]):
+                return row[0]
+        except sqlite3.Error:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
     pattern = os.path.join(
         codex_home, "sessions", "*", "*", "*", f"rollout-*-{session_id}.jsonl",
     )
@@ -528,17 +542,18 @@ def claude_context_window(pane_output: str = "", model_id: str = "") -> int:
 
 
 def read_claude_transcript_context(path: str, window: int = 0) -> ContextUsage | None:
-    """Оценка контекста по последнему ответу модели в транскрипте.
-
-    Используется, когда `/context` недоступен (например, сессия занята).
-    `window` — размер окна от `claude_context_window`; при 0 процент не считаем.
-    """
+    """Оценка контекста по последнему ответу модели в транскрипте (чтение с хвоста файла)."""
     if not path or not os.path.exists(path):
         return None
     usage, model = None, ""
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
+        for attempt in (512 * 1024, None):
+            if attempt:
+                lines = _tail_lines(path, attempt)
+            else:
+                with open(path, encoding="utf-8", errors="replace") as full_handle:
+                    lines = full_handle.read().splitlines()
+            for line in reversed(lines):
                 if '"usage"' not in line:
                     continue
                 try:
@@ -547,6 +562,9 @@ def read_claude_transcript_context(path: str, window: int = 0) -> ContextUsage |
                     continue
                 if isinstance(message, dict) and isinstance(message.get("usage"), dict):
                     usage, model = message["usage"], message.get("model") or model
+                    break
+            if usage or attempt is None:
+                break
     except OSError:
         return None
     if not usage:
@@ -564,6 +582,93 @@ def read_claude_transcript_context(path: str, window: int = 0) -> ContextUsage |
         percent=round(used / total * 100, 1) if total else 0.0,
         approximate=True,
     )
+
+
+def claude_stats_from_statusline(status_payload: dict | None, effort: str = "") -> SessionStats | None:
+    """Мгновенная сборка SessionStats из живого statusLine Claude Code (0 сек, без скролла TUI)."""
+    if not isinstance(status_payload, dict) or not status_payload:
+        return None
+    ctx_raw = status_payload.get("context_window") or {}
+    limits_raw = status_payload.get("rate_limits") or {}
+    context = None
+    size = int(ctx_raw.get("size") or 0)
+    used_pct = ctx_raw.get("used_percentage")
+    if size > 0 and isinstance(used_pct, (int, float)):
+        used_tokens = round(size * float(used_pct) / 100.0)
+        context = ContextUsage(
+            used_tokens=used_tokens,
+            total_tokens=size,
+            percent=round(float(used_pct), 1),
+            approximate=True,
+        )
+    limits: list[LimitWindow] = []
+    for key, label in (("five_hour", "Сессия (5ч)"), ("seven_day", "Неделя")):
+        win = limits_raw.get(key)
+        if not isinstance(win, dict) or not isinstance(win.get("used_percentage"), (int, float)):
+            continue
+        resets_str = ""
+        if win.get("resets_at"):
+            try:
+                dt = datetime.fromtimestamp(float(win["resets_at"])).astimezone()
+                resets_str = dt.strftime("%d.%m %H:%M")
+            except (TypeError, ValueError, OSError):
+                resets_str = ""
+        limits.append(LimitWindow(
+            name=label,
+            used_percent=round(float(win["used_percentage"]), 1),
+            resets=resets_str,
+        ))
+    if not context and not limits:
+        return None
+    return SessionStats(
+        agent="claude",
+        model=str(status_payload.get("display_name") or status_payload.get("model_id") or ""),
+        effort=effort or str(status_payload.get("effort") or ""),
+        session_id=str(status_payload.get("session_id") or ""),
+        context=context,
+        limits=limits,
+    )
+
+
+def antigravity_quota_from_statusline(quota: dict | None) -> list[str]:
+    """Format live quota map directly from Antigravity statusLine payload (0ms, no CLI spawn)."""
+    if not isinstance(quota, dict) or not quota:
+        return []
+    now = datetime.now(timezone.utc)
+    names = {
+        "gemini-5h": ("Gemini Models", "5 часов"),
+        "gemini-weekly": ("Gemini Models", "Неделя"),
+        "3p-5h": ("Claude & GPT", "5 часов"),
+        "3p-weekly": ("Claude & GPT", "Неделя"),
+    }
+    grouped: dict[str, list[str]] = {}
+    for key, bucket in quota.items():
+        if not isinstance(bucket, dict):
+            continue
+        rem = bucket.get("remaining_fraction")
+        if not isinstance(rem, (int, float)) or not 0 <= rem <= 1:
+            continue
+        resets = ""
+        reset_iso = bucket.get("reset_time")
+        if isinstance(reset_iso, str) and reset_iso:
+            try:
+                norm = re.sub(r"\.(\d+)(?=Z|[+-]\d{2}:\d{2}$)", lambda m: "." + m[1][:6].ljust(6, "0"), reset_iso)
+                dt = datetime.fromisoformat(norm.replace("Z", "+00:00"))
+                if dt > now:
+                    resets = dt.astimezone().strftime(" · сброс %d.%m %H:%M")
+            except ValueError:
+                pass
+        grp, win_label = names.get(key, ("Квоты", key))
+        pct = max(0.0, float(rem) * 100.0)
+        amt = f"{pct:.1f}".removesuffix(".0")
+        grouped.setdefault(grp, []).append(f"{win_label} · {amt}% {progress_bar(pct, 6)}{resets}")
+    if not grouped:
+        return []
+    lines = ["📈 Остаток лимитов"]
+    for grp, items in grouped.items():
+        lines.append(grp)
+        lines.extend(items)
+    return lines
 
 
 # ---------------------------------------------------------------------------

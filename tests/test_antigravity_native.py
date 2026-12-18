@@ -294,7 +294,9 @@ class NativeLaunchTests(unittest.TestCase):
             "tmux", "new-session", "-d", "-s", SESSION,
             "-c", "/mock/with spaces", "/mock/agy", "--settings",
         ])
-        config = json.loads(argv[9])["statusLine"]
+        payload = json.loads(argv[9])
+        self.assertIs(payload["showFeedbackSurvey"], False)
+        config = payload["statusLine"]
         self.assertTrue(config["enabled"])
         self.assertTrue(config["stack_with_default"])
         self.assertEqual(shlex.split(config["command"]), [
@@ -509,3 +511,288 @@ Antigravity CLI requires permission to read, edit, and execute files here.
             self.assertEqual(self.poll(live_status=live_status), [])
         tg_sessions.save_session_id(PANE, SID)
         self.assertEqual(self.poll(), [])
+
+
+class NativeFeedbackSurveyTests(unittest.TestCase):
+    SURVEY_SCREEN = (
+        "  Готово.\n"
+        "\n"
+        " \x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m\n"
+        " \x1b[94m[1] Good  [2] Fine  [3] Bad  [0] Skip\x1b[39m\n"
+        "\n"
+        "\x1b[90m? for shortcuts\x1b[39m   \x1b[32maccept-edits\x1b[2m\x1b[39m · Gemini 4 Neon · high · 1 task(s) · /tasks\n"
+    )
+    QUOTED_IN_CHAT = (
+        "  How's the CLI experience so far? Help us improve:\n"
+        "  [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+        "──────────────────────────────────────────────────\n"
+        "> \n"
+        "──────────────────────────────────────────────────\n"
+        "? for shortcuts   accept-edits · Gemini 4 Neon · high\n"
+    )
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for target, attr, val in (
+            (tg_sessions, "SESSIONS_FILE", str(root / "sessions.json")),
+            (tg_resume, "RESUME_FILE", str(root / "resume.json")),
+            (watcher.tg_agy_delivery, "BRAIN_DIR", root / "brain"),
+            (watcher, "_last_agy_reconcile_probe", {}),
+            (watcher, "_last_agy_rt_poll", {}),
+            (watcher, "_last_agy_survey_dismiss", {}),
+            (watcher, "_agy_draft_wait", {}),
+        ):
+            p = patch.object(target, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        tg_sessions.save_topic(PANE, 100)
+        tg_sessions.save_agent(PANE, "antigravity")
+        tg_sessions.save_project(PANE, "/fixture/project")
+        tg_sessions.save_startup(PANE, {
+            "session": SESSION, "project": "/fixture/project", "launcher": "/fixture/agy",
+            "native": True, "ready": True, "display_name": "Gemini 4 Neon (High)", "live_effort": "high",
+        })
+        status.record_status(PANE, SESSION, {
+            "agent_state": "idle", "tool_confirmation_pending": False, "conversation_id": SID,
+            "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)", "effort": "high"},
+        })
+
+    def test_detector_matches_active_survey_and_ignores_quoted_text_above_composer(self):
+        self.assertTrue(watcher.is_agy_feedback_survey_screen(self.SURVEY_SCREEN))
+        self.assertTrue(watcher.is_agy_feedback_survey_screen(
+            "How's the CLI experience so far? Help us improve:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+        ))
+        self.assertFalse(watcher.is_agy_feedback_survey_screen(self.QUOTED_IN_CHAT))
+        self.assertFalse(watcher.is_agy_feedback_survey_screen("Requesting permission for:\n  ls\nRun this command?\n"))
+
+    def test_poll_auto_answers_1_with_cooldown_and_skips_when_permission_pending(self):
+        state = tg_sessions._load()["pane_to_startup"][PANE]
+        with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \
+                patch.object(watcher, "_agy_pane_matches_startup", return_value=True), \
+                patch.object(watcher, "_probe_agy_tui", return_value=None), \
+                patch.object(watcher, "_agy_permission_screen", return_value=self.SURVEY_SCREEN), \
+                patch.object(watcher.tg_agy_permission_bridge, "poll"), \
+                patch.object(watcher, "tmux_send_keys", return_value=True) as send_keys, \
+                patch.object(watcher.time, "monotonic", side_effect=[10.0, 10.0, 12.1, 12.1, 15.0, 15.0]):
+            watcher._poll_native_agy(PANE, state, 100)
+            # Within 3s cooldown: must not send a second '1' into the reopened composer.
+            watcher._poll_native_agy(PANE, state, 100)
+            # After 3s cooldown: if survey still shown, retries '1'.
+            watcher._poll_native_agy(PANE, state, 100)
+        self.assertEqual(send_keys.call_args_list, [call(PANE, "1"), call(PANE, "1")])
+
+        status.record_status(PANE, SESSION, {
+            "agent_state": "tool_use", "tool_confirmation_pending": True, "conversation_id": SID,
+        })
+        watcher._last_agy_reconcile_probe.clear()
+        watcher._last_agy_survey_dismiss.clear()
+        with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \
+                patch.object(watcher, "_agy_pane_matches_startup", return_value=True), \
+                patch.object(watcher, "_probe_agy_tui", return_value=None), \
+                patch.object(watcher, "_agy_permission_screen", return_value=self.SURVEY_SCREEN), \
+                patch.object(watcher.tg_agy_permission_bridge, "poll"), \
+                patch.object(watcher, "tmux_send_keys", return_value=True) as send_keys:
+            watcher._poll_native_agy(PANE, state, 100)
+        send_keys.assert_not_called()
+
+    def test_pending_message_triggers_immediate_survey_dismiss_then_delivers(self):
+        tg_sessions.queue_message(PANE, "продолжай", 77)
+        state = tg_sessions._load()["pane_to_startup"][PANE]
+        watcher._last_agy_reconcile_probe[PANE] = 100.0
+        with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \
+                patch.object(watcher, "_agy_pane_matches_startup", return_value=True), \
+                patch.object(watcher, "_agy_composer_state", return_value="unavailable"), \
+                patch.object(watcher, "_agy_permission_screen", return_value=self.SURVEY_SCREEN), \
+                patch.object(watcher.tg_agy_permission_bridge, "poll"), \
+                patch.object(watcher, "tmux_send_keys", return_value=True) as send_keys, \
+                patch.object(watcher.time, "monotonic", return_value=100.5):
+            watcher._poll_native_agy(PANE, state, 100)
+        self.assertEqual(send_keys.call_args_list, [call(PANE, "1")])
+        self.assertEqual(len(tg_sessions.pending_messages(PANE)), 1)
+
+
+class NativeStartupModelSyncTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for target, attr, val in (
+            (tg_sessions, "SESSIONS_FILE", str(root / "sessions.json")),
+            (tg_resume, "RESUME_FILE", str(root / "resume.json")),
+            (watcher.tg_agy_delivery, "BRAIN_DIR", root / "brain"),
+            (watcher, "_last_header_digest", {}),
+            (watcher, "_last_agy_reconcile_probe", {}),
+            (watcher, "_last_agy_rt_poll", {}),
+            (watcher, "_last_agy_survey_dismiss", {}),
+            (watcher, "CHAT_ID", 12345),
+        ):
+            p = patch.object(target, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        tg_sessions.save_topic(PANE, 100)
+        tg_sessions.save_agent(PANE, "antigravity")
+        tg_sessions.save_project(PANE, "/fixture/sharaputdinimanov")
+        tg_sessions.save_model_settings(PANE, "gemini-4-neon-high", "high")
+        tg_sessions.save_header_msg(PANE, 555)
+        tg_sessions.save_startup(PANE, {
+            "session": SESSION, "project": "/fixture/sharaputdinimanov", "launcher": "/fixture/agy",
+            "native": True, "ready": False, "started_at": 1000.0, "message_id": 555, "resume_id": "",
+        })
+
+    def test_waits_for_requested_model_instead_of_rendering_early_default_model(self):
+        models = [
+            watcher.agy_models.AgyModel("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            watcher.agy_models.AgyModel("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+        ]
+        status.record_status(PANE, SESSION, {
+            "agent_state": "idle", "tool_confirmation_pending": False,
+            "model": {"id": "Gemini 4 Carbon (Low)", "display_name": "Gemini 4 Carbon (Low)"},
+        })
+        with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \
+                patch.object(watcher.agy_models, "_load_catalog_cache", return_value=(1.0, models, models[1])), \
+                patch.object(watcher.tg_agy_permission_bridge, "poll"), \
+                patch.object(watcher, "_probe_agy_tui", return_value=None), \
+                patch.object(watcher, "_agy_permission_screen", return_value=""), \
+                patch.object(watcher, "tg_edit", return_value={"ok": True}) as edit, \
+                patch.object(watcher.time, "time", return_value=1002.0):
+            state = tg_sessions._load()["pane_to_startup"][PANE]
+            watcher._poll_native_agy(PANE, state, 100)
+            self.assertFalse(tg_sessions._load()["pane_to_startup"][PANE]["ready"])
+            edit.assert_not_called()
+
+            # CLI finishes applying --model gemini-4-neon-high
+            status.record_status(PANE, SESSION, {
+                "agent_state": "idle", "tool_confirmation_pending": False,
+                "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)", "effort": "high"},
+            })
+            state = tg_sessions._load()["pane_to_startup"][PANE]
+            watcher._poll_native_agy(PANE, state, 100)
+            self.assertTrue(tg_sessions._load()["pane_to_startup"][PANE]["ready"])
+            edit.assert_called_once()
+            rendered = edit.call_args.args[1]
+            self.assertIn("Gemini 4 Neon (High)", rendered)
+            self.assertIn("Effort: high", rendered)
+            self.assertNotIn("Carbon", rendered)
+
+    def test_timeout_falls_back_to_ready_and_refreshes_header_when_live_model_updates(self):
+        models = [
+            watcher.agy_models.AgyModel("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            watcher.agy_models.AgyModel("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+        ]
+        status.record_status(PANE, SESSION, {
+            "agent_state": "idle", "tool_confirmation_pending": False,
+            "model": {"id": "Gemini 4 Carbon (Low)", "display_name": "Gemini 4 Carbon (Low)"},
+        })
+        with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \
+                patch.object(watcher.agy_models, "_load_catalog_cache", return_value=(1.0, models, models[1])), \
+                patch.object(watcher.tg_agy_permission_bridge, "poll"), \
+                patch.object(watcher, "_probe_agy_tui", return_value=None), \
+                patch.object(watcher, "_agy_permission_screen", return_value=""), \
+                patch.object(watcher, "tg_edit", return_value={"ok": True}) as edit, \
+                patch.object(watcher.time, "time", return_value=1010.0):
+            state = tg_sessions._load()["pane_to_startup"][PANE]
+            watcher._poll_native_agy(PANE, state, 100)
+            self.assertTrue(tg_sessions._load()["pane_to_startup"][PANE]["ready"])
+            self.assertEqual(edit.call_count, 1)
+            self.assertIn("Gemini 4 Carbon (Low)", edit.call_args.args[1])
+
+            # Later CLI reports the real applied model: header card must update automatically.
+            status.record_status(PANE, SESSION, {
+                "agent_state": "idle", "tool_confirmation_pending": False,
+                "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)", "effort": "high"},
+            })
+            state = tg_sessions._load()["pane_to_startup"][PANE]
+            watcher._poll_native_agy(PANE, state, 100)
+            self.assertEqual(edit.call_count, 2)
+            self.assertIn("Gemini 4 Neon (High)", edit.call_args.args[1])
+            self.assertIn("Effort: high", edit.call_args.args[1])
+
+            # Another poll with unchanged model must not spam tg_edit.
+            state = tg_sessions._load()["pane_to_startup"][PANE]
+            watcher._poll_native_agy(PANE, state, 100)
+            self.assertEqual(edit.call_count, 2)
+
+
+class NativeUnavailableComposerAndErrorReadTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        for target, attr, val in (
+            (tg_sessions, "SESSIONS_FILE", str(root / "sessions.json")),
+            (tg_resume, "RESUME_FILE", str(root / "resume.json")),
+            (watcher.tg_agy_delivery, "BRAIN_DIR", root / "brain"),
+            (watcher, "_agy_unavailable_wait", {}),
+            (watcher, "_agy_draft_wait", {}),
+            (watcher, "_last_agy_error_probe", {}),
+            (watcher, "_last_agy_reconcile_probe", {}),
+            (watcher, "_last_agy_rt_poll", {}),
+            (watcher, "_last_agy_survey_dismiss", {}),
+        ):
+            p = patch.object(target, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        tg_sessions.save_topic(PANE, 100)
+        tg_sessions.save_agent(PANE, "antigravity")
+        tg_sessions.save_project(PANE, "/fixture/project")
+        tg_sessions.save_startup(PANE, {
+            "session": SESSION, "project": "/fixture/project", "launcher": "/fixture/agy",
+            "native": True, "ready": True, "display_name": "Gemini 4 Neon (High)", "live_effort": "high",
+        })
+        status.record_status(PANE, SESSION, {
+            "agent_state": "idle", "tool_confirmation_pending": False, "conversation_id": SID,
+            "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)", "effort": "high"},
+        })
+
+    def test_unavailable_composer_alerts_once_after_15s_with_reason_and_logs(self):
+        tg_sessions.queue_message(PANE, "продолжай", 801)
+        state = tg_sessions._load()["pane_to_startup"][PANE]
+        watcher._last_agy_reconcile_probe[PANE] = 1000.0
+        watcher._last_agy_rt_poll[PANE] = 1000.0
+        with patch.object(watcher.agy_models, "agy_pane_is_protected", return_value=True), \
+                patch.object(watcher, "_agy_pane_matches_startup", return_value=True), \
+                patch.object(watcher, "_agy_composer_state", return_value="unavailable"), \
+                patch.object(watcher, "_agy_permission_screen", return_value=""), \
+                patch.object(watcher, "_agy_unavailable_reason", return_value=(
+                    "включён режим прокрутки tmux (copy-mode — нажми q или Esc)", "copy_mode mode=1"
+                )), \
+                patch.object(watcher.tg_agy_permission_bridge, "poll"), \
+                patch.object(watcher, "tg_send", return_value={"ok": True}) as send, \
+                patch.object(watcher.logger, "warning") as warn:
+            with patch.object(watcher.time, "monotonic", return_value=100.0):
+                watcher._poll_native_agy(PANE, state, 100)
+            send.assert_not_called()
+            with patch.object(watcher.time, "monotonic", return_value=110.0):
+                watcher._poll_native_agy(PANE, state, 100)
+            send.assert_not_called()
+            with patch.object(watcher.time, "monotonic", return_value=116.0):
+                watcher._poll_native_agy(PANE, state, 100)
+            send.assert_called_once()
+            self.assertIn("copy-mode", send.call_args.args[0])
+            self.assertEqual(send.call_args.kwargs["reply_to"], 801)
+            warn.assert_called_once()
+            self.assertTrue(tg_sessions.pending_messages(PANE)[0].get("unavailable_notice_sent"))
+            # Subsequent polls do not spam.
+            with patch.object(watcher.time, "monotonic", return_value=140.0):
+                watcher._poll_native_agy(PANE, state, 100)
+            self.assertEqual(send.call_count, 1)
+
+    def test_read_agy_terminal_error_works_even_when_composer_replaced_by_survey(self):
+        survey_error_screen = "\n".join([
+            "────────────────────────────────────────────────────────────",
+            "> [TG | ~/.claude/tg-integration] [tg-message-id:901] deploy",
+            "⚠ agent executor error: Bad Gateway",
+            "Error ID: err-901",
+            "",
+            " How's the CLI experience so far? Help us improve:",
+            " [1] Good  [2] Fine  [3] Bad  [0] Skip",
+            "? for shortcuts",
+        ])
+        meta_ok = subprocess.CompletedProcess([], 0, stdout=f"{SESSION} 0\n", stderr="")
+        cap_ok = subprocess.CompletedProcess([], 0, stdout=survey_error_screen, stderr="")
+        with patch.object(watcher.subprocess, "run", side_effect=[meta_ok, cap_ok]):
+            msg = watcher._read_agy_terminal_error(PANE, SESSION, 901)
+        self.assertIn("Bad Gateway", msg)
+        self.assertIn("err-901", msg)

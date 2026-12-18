@@ -71,12 +71,15 @@ class NativeDeliveryTests(unittest.TestCase):
         self.append("PLANNER_RESPONSE", "intermediate")
         self.append("PLANNER_RESPONSE", "tool text", tool_calls=[{"name": "tool"}])
         self.pump()
-        self.send.assert_not_called()
+        # Terminal turn mirrors directly to topic; intermediate/tool text for 101 is still ignored.
+        self.send.assert_called_once_with("terminal reply", topic_id=TOPIC, reply_to=None, parse_mode="HTML")
         self.append("PLANNER_RESPONSE", "final output", thinking="private reasoning")
         self.pump(agent_state="working")
-        self.send.assert_not_called()
+        self.assertEqual(self.send.call_count, 1)
         self.pump()
-        self.send.assert_called_once_with("final output", topic_id=TOPIC, reply_to=101, parse_mode="HTML")
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args, ("final output",))
+        self.assertEqual(self.send.call_args.kwargs, {"topic_id": TOPIC, "reply_to": 101, "parse_mode": "HTML"})
         self.assertEqual(tg_sessions.get_pane(88), PANE)
 
     def test_claim_survives_poll_restart_and_repeated_update(self):
@@ -214,7 +217,7 @@ class NativeDeliveryTests(unittest.TestCase):
         self.assertEqual([(c.kwargs["reply_to"], c.args[0]) for c in self.send.call_args_list],
                          [(101, "first answer"), (102, "second answer")])
 
-    def test_canceled_turn_then_manual_input_releases_backlog_and_keeps_manual_final_private(self):
+    def test_canceled_turn_then_manual_input_releases_backlog_and_mirrors_manual_final(self):
         for text, ident in (("slow", 101), ("follow up", 102)):
             tg_sessions.queue_message(PANE, text, ident)
             self.pump(agent_state="working")
@@ -227,7 +230,9 @@ class NativeDeliveryTests(unittest.TestCase):
         self.assertEqual(self.send.call_args.kwargs["reply_to"], 101)
         self.assertEqual(tg_sessions._load()["pane_to_agy_turn"][PANE]["message_id"], 102)
         self.pump()
-        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args, ("manual response",))
+        self.assertIsNone(self.send.call_args.kwargs["reply_to"])
         self.append("USER_INPUT", delivery.literal_prompt("follow up", 102), step_index=282)
         self.append("PLANNER_RESPONSE", "follow up final", step_index=283)
         self.pump()
@@ -513,10 +518,11 @@ class NativeDeliveryTests(unittest.TestCase):
         self.pump(agent_state="working")
         self.pump()
         self.append("USER_INPUT", "from the terminal", step_index=303)
-        self.append("PLANNER_RESPONSE", "private terminal answer", step_index=304)
+        self.append("PLANNER_RESPONSE", "mirrored terminal answer", step_index=304)
         self.pump()
         self.assertEqual([(c.kwargs["reply_to"], c.args[0]) for c in self.send.call_args_list], [
-            (101, "early answer"), (101, "late on first"), (102, "second answer")])
+            (101, "early answer"), (101, "late on first"), (102, "second answer"),
+            (None, "mirrored terminal answer")])
         self.assertFalse(tg_sessions._load()[delivery._CONTINUATIONS])
 
     def test_switching_conversations_delivers_only_from_the_pinned_log(self):
@@ -548,15 +554,15 @@ class NativeDeliveryTests(unittest.TestCase):
         self.assertNotEqual(first.args[0], failed.args[0])
         self.append("PLANNER_RESPONSE", "newest answer", step_index=301)
         self.append("USER_INPUT", "terminal", step_index=302)
-        self.append("PLANNER_RESPONSE", "private terminal answer", step_index=303)
+        self.append("PLANNER_RESPONSE", "mirrored terminal answer", step_index=303)
         self.send.side_effect = None
         delivery._continuation_in_file.cache_clear()
         self.pump()
         self.pump()
         self.pump()
-        self.assertEqual([c.args[0] for c in self.send.call_args_list],
-                         [first.args[0], failed.args[0], failed.args[0], "newest answer"])
-        self.assertTrue(all(c.kwargs["reply_to"] == 101 for c in self.send.call_args_list))
+        self.assertEqual([(c.kwargs["reply_to"], c.args[0]) for c in self.send.call_args_list], [
+            (101, first.args[0]), (101, failed.args[0]), (101, failed.args[0]),
+            (101, "newest answer"), (None, "mirrored terminal answer")])
         self.assertFalse(tg_sessions._load()[delivery._CONTINUATIONS])
 
     def test_rewritten_log_requires_the_original_native_input(self):
@@ -611,3 +617,279 @@ class NativeDeliveryTests(unittest.TestCase):
         prompt = delivery.literal_prompt("first\x1b[201~\nsecond", 101)
         self.assertNotIn("\x1b", prompt)
         self.assertTrue(prompt.endswith("first[201~\nsecond"))
+
+    def test_terminal_input_and_subagent_followup_mirror_without_backfilling_history(self):
+        # Historical terminal turn present before watcher attaches must not be backfilled.
+        self.append("USER_INPUT", "old terminal prompt", step_index=1)
+        self.append("PLANNER_RESPONSE", "old terminal answer", step_index=2)
+        self.pump()
+        self.send.assert_not_called()
+
+        # New terminal turn mirrors once idle, then a subagent followup also mirrors without duplicating.
+        self.append("USER_INPUT", "fresh terminal prompt", step_index=3)
+        self.append("PLANNER_RESPONSE", "running tools", tool_calls=[{"name": "run_command"}], step_index=4)
+        self.pump(agent_state="working")
+        self.send.assert_not_called()
+        self.append("PLANNER_RESPONSE", "first terminal answer", step_index=5)
+        self.pump(agent_state="working")
+        self.send.assert_not_called()
+        self.pump()
+        self.pump()
+        self.append("SYSTEM_MESSAGE", "subagent finished", step_index=6)
+        self.append("PLANNER_RESPONSE", "subagent summary", step_index=7)
+        self.pump()
+        self.pump()
+        self.assertEqual(
+            [(c.kwargs["topic_id"], c.kwargs["reply_to"], c.args[0]) for c in self.send.call_args_list],
+            [(TOPIC, None, "first terminal answer"), (TOPIC, None, "subagent summary")],
+        )
+
+    def test_in_progress_terminal_turn_at_attach_delivers_final_answer(self):
+        self.append("USER_INPUT", "started before watcher restarted", step_index=10)
+        self.append("PLANNER_RESPONSE", "working", tool_calls=[{"name": "run_command"}], step_index=11)
+        self.pump(agent_state="working")
+        self.send.assert_not_called()
+        self.append("PLANNER_RESPONSE", "completed after restart", step_index=12)
+        self.pump()
+        self.send.assert_called_once_with("completed after restart", topic_id=TOPIC, reply_to=None, parse_mode="HTML")
+
+    def test_terminal_mirror_chunk_retry_and_closed_pane_flush(self):
+        self.pump()
+        self.append("USER_INPUT", "long terminal request", step_index=20)
+        self.append("PLANNER_RESPONSE", "b" * 5000, step_index=21)
+        self.send.side_effect = [
+            {"ok": True, "result": {"message_id": 201}},
+            {"ok": False},
+            {"ok": True, "result": {"message_id": 202}},
+        ]
+        self.pump()
+        delivery.poll_closed_pane(PANE, SESSION, TOPIC, send=self.send)
+        sent = self.send.call_args_list
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[1], sent[2])
+        self.assertTrue(all(c.kwargs["reply_to"] is None for c in sent))
+
+    def test_extract_terminal_error_parses_cli_error_after_message_id(self):
+        screen = "\n".join([
+            "⚠ Eligibility Check",
+            "  ⎿  Startup warning before user prompt.",
+            "────────────────────────────────────────────────────────────",
+            "> [TG | ~/.claude/tg-integration] [tg-message-id:43225] Большое сообщение",
+            "  ⚠ Это просто строка внутри сообщения пользователя с отступом",
+            "",
+            "⚠ Eligibility Check",
+            "  ⎿  Eligibility check failed: Your current account is not eligible for Antigravity,",
+            "  because it is not currently available in your location.",
+            "",
+            " ┃ Auto is now the default agent mode",
+            " ┃ esc to dismiss",
+            "────────────────────────────────────────────────────────────",
+            "> ",
+            "────────────────────────────────────────────────────────────",
+            "? for shortcuts                               accept-edits · Gemini 4 Neon · high",
+        ])
+        self.assertEqual(
+            delivery.extract_terminal_error(screen, 43225),
+            "⚠️ Antigravity (Eligibility Check): Eligibility check failed: Your current account "
+            "is not eligible for Antigravity, because it is not currently available in your location.",
+        )
+
+    def test_extract_terminal_error_ignores_prior_errors_and_other_messages(self):
+        screen = "\n".join([
+            "⚠ Eligibility Check",
+            "  ⎿  Startup warning.",
+            "────────────────────────────────────────────────────────────",
+            "> [TG | ~/.claude/tg-integration] [tg-message-id:43213] first",
+            "────────────────────────────────────────────────────────────",
+            "> [TG | ~/.claude/tg-integration] [tg-message-id:43214] second",
+            "⚠ Rate Limit",
+            "  ⎿  Too many requests",
+            "────────────────────────────────────────────────────────────",
+            "> ",
+            "────────────────────────────────────────────────────────────",
+            "? for shortcuts",
+        ])
+        self.assertEqual(delivery.extract_terminal_error(screen, 43213), "")
+        self.assertEqual(
+            delivery.extract_terminal_error(screen, 43214),
+            "⚠️ Antigravity (Rate Limit): Too many requests",
+        )
+        self.assertEqual(delivery.extract_terminal_error(screen, 99999), "")
+
+    def test_pump_forwards_terminal_error_immediately_and_clears_turn(self):
+        tg_sessions.queue_message(PANE, "hello", 501)
+        read_err = Mock(return_value="⚠️ Antigravity (Eligibility Check): Location blocked")
+        # First pump submits the queued message and creates the active turn.
+        delivery.pump(
+            PANE, SESSION, TOPIC, self.status,
+            submit=self.submit, send=self.send, read_terminal_error=read_err,
+        )
+        self.submit.assert_called_once()
+        # Second pump observes idle + unconfirmed turn and forwards the TUI error.
+        delivery.pump(
+            PANE, SESSION, TOPIC, self.status,
+            submit=self.submit, send=self.send, read_terminal_error=read_err,
+        )
+        read_err.assert_called_once_with(501)
+        self.send.assert_called_once_with(
+            "⚠️ Antigravity (Eligibility Check): Location blocked",
+            topic_id=TOPIC, reply_to=501, parse_mode=None,
+        )
+        self.assertIsNone(tg_sessions._load().get("pane_to_agy_turn", {}).get(PANE))
+        # Third pump does not resend anything.
+        delivery.pump(
+            PANE, SESSION, TOPIC, self.status,
+            submit=self.submit, send=self.send, read_terminal_error=read_err,
+        )
+        self.assertEqual(self.send.call_count, 1)
+
+    def test_pump_skips_terminal_error_probe_once_input_confirmed(self):
+        tg_sessions.queue_message(PANE, "hello", 502)
+        read_err = Mock(return_value="⚠️ Antigravity (Noise): should not fire")
+        delivery.pump(
+            PANE, SESSION, TOPIC, self.status,
+            submit=self.submit, send=self.send, read_terminal_error=read_err,
+        )
+        self.append("USER_INPUT", delivery.literal_prompt("hello", 502))
+        delivery.pump(
+            PANE, SESSION, TOPIC, self.status,
+            submit=self.submit, send=self.send, read_terminal_error=read_err,
+        )
+        read_err.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_extract_terminal_error_finds_executor_error_and_error_id_when_survey_replaces_composer(self):
+        screen = "\n".join([
+            "────────────────────────────────────────────────────────────",
+            "> [TG | ~/.claude/tg-integration] [tg-message-id:43955] да",
+            "  Готово.",
+            "────────────────────────────────────────────────────────────",
+            "> [TG | ~/.claude/tg-integration] [tg-message-id:43967] давай выкатываем",
+            "● Edited 2 files (pubspec.yaml, STATE.md)",
+            "",
+            "⚠ agent executor error: generating and executing: request failed: Bad Gateway",
+            "Error ID: 10264c86-27cd-453f-bfea-b126fb12513b-353",
+            "",
+            " How's the CLI experience so far? Help us improve:",
+            " [1] Good  [2] Fine  [3] Bad  [0] Skip",
+            "",
+            "? for shortcuts                               accept-edits · Gemini 4 Neon · high",
+        ])
+        self.assertEqual(
+            delivery.extract_terminal_error(screen, 43967),
+            "⚠️ Antigravity (agent executor error: generating and executing: request failed: Bad Gateway): "
+            "Error ID: 10264c86-27cd-453f-bfea-b126fb12513b-353",
+        )
+
+    def test_planner_error_and_error_message_notify_set_error_state_and_unblock_next_message(self):
+        tg_sessions.queue_message(PANE, "выкатываем", 601)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("выкатываем", 601), step_index=332)
+        self.append("PLANNER_RESPONSE", None, status="ERROR", step_index=347,
+                    error="stream reading error: unexpected EOF", tool_calls=[{"name": "run_command"}])
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 348, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error (attempt 3): stream reading error: unexpected EOF",
+            }) + "\n")
+        # While still working/retrying, error must not be sent prematurely.
+        self.pump(agent_state="working")
+        self.send.assert_not_called()
+
+        # Once idle, error is forwarded (preferring TUI details when available), turn closes,
+        # runtime_state becomes error, and a subsequent Telegram message is submitted without deadlock.
+        read_err = Mock(return_value="⚠️ Antigravity (agent executor error: Bad Gateway): Error ID: abc-353")
+        delivery.pump(
+            PANE, SESSION, TOPIC, self.status,
+            submit=self.submit, send=self.send, read_terminal_error=read_err,
+        )
+        self.assertEqual(self.send.call_count, 1)
+        self.assertIn("Bad Gateway", self.send.call_args.args[0])
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 601)
+        data = tg_sessions._load()
+        self.assertNotIn(PANE, data.get("pane_to_agy_turn", {}))
+        self.assertEqual(data["pane_to_runtime_state"][PANE]["state"], "error")
+
+        tg_sessions.queue_message(PANE, "че там", 602)
+        self.pump()
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args.args[0], delivery.literal_prompt("че там", 602))
+
+    def test_planner_error_falls_back_to_transcript_error_detail_and_can_recover_before_idle(self):
+        tg_sessions.queue_message(PANE, "first", 610)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("first", 610), step_index=10)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 11, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error (attempt 1): stream reading error: unexpected EOF",
+            }) + "\n")
+        self.pump(agent_state="working")
+        self.send.assert_not_called()
+        # Successful retry clears the transient error.
+        self.append("PLANNER_RESPONSE", "recovered cleanly", step_index=12)
+        self.pump()
+        self.send.assert_called_once_with("recovered cleanly", topic_id=TOPIC, reply_to=610, parse_mode="HTML")
+
+        # Without recovery and without TUI error text, transcript error detail is forwarded.
+        tg_sessions.queue_message(PANE, "second", 611)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("second", 611), step_index=13)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 14, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error (attempt 3): unexpected EOF",
+            }) + "\n")
+        self.pump()
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 611)
+        self.assertIn("unexpected EOF", self.send.call_args.args[0])
+        self.assertIn("ошибкой", self.send.call_args.args[0])
+
+    def test_confirmed_stale_idle_turn_probes_tui_error_and_never_deadlocks_new_messages(self):
+        tg_sessions.queue_message(PANE, "stuck", 620)
+        read_err = Mock(return_value="⚠️ Antigravity (agent executor error): Bad Gateway")
+        with patch.object(delivery.time, "time", return_value=100.0):
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err)
+            self.append("USER_INPUT", delivery.literal_prompt("stuck", 620), step_index=20)
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err)
+        # Immediately at idle, TUI error probe is still suppressed.
+        read_err.assert_not_called()
+        # After CONFIRMED_IDLE_ERROR_DELAY, TUI error is probed and closes the stuck turn.
+        with patch.object(delivery.time, "time", return_value=100.0 + delivery.CONFIRMED_IDLE_ERROR_DELAY):
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err)
+        read_err.assert_called_once_with(620)
+        self.assertIn("Bad Gateway", self.send.call_args.args[0])
+        self.assertNotIn(PANE, tg_sessions._load().get("pane_to_agy_turn", {}))
+
+        # Even when TUI has no visible error banner, a silent idle stall allows the next TG message through.
+        self.send.reset_mock()
+        tg_sessions.queue_message(PANE, "silent stall", 621)
+        with patch.object(delivery.time, "time", return_value=200.0):
+            self.pump()
+            self.append("USER_INPUT", delivery.literal_prompt("silent stall", 621), step_index=21)
+            self.pump()
+        with patch.object(delivery.time, "time", return_value=200.0 + delivery.CONFIRMED_IDLE_ERROR_DELAY):
+            self.pump()
+            tg_sessions.queue_message(PANE, "wake up", 622)
+            self.pump()
+        self.assertEqual(self.submit.call_args.args[0], delivery.literal_prompt("wake up", 622))
+
+    def test_continuation_forwards_background_error_message_once(self):
+        self.start_continuation()
+        self.send.reset_mock()
+        self.append("SYSTEM_MESSAGE", "background task done", step_index=284)
+        self.append("PLANNER_RESPONSE", None, status="ERROR", step_index=285, error="stream error")
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 286, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error (attempt 3): Bad Gateway",
+            }) + "\n")
+        self.pump(agent_state="working")
+        self.send.assert_not_called()
+        delivery._continuation_in_file.cache_clear()
+        self.pump()
+        self.pump()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 101)
+        self.assertIn("Bad Gateway", self.send.call_args.args[0])
+        self.assertEqual(tg_sessions._load()["pane_to_runtime_state"][PANE]["state"], "error")

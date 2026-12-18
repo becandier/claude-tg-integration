@@ -21,7 +21,14 @@ DECISIONS = {
 }
 CURRENT_ROWS = (("y", "n"), ("c",), ("p",))
 LEGACY_ROWS = (("y", "n"),)
-KNOWN_COMMANDS = {"git", "make", "rm", "mv", "cp", "curl", "bash", "sh", "zsh", "go", "python3", "npm", "docker", "touch"}
+KNOWN_COMMANDS = {
+    "git", "make", "rm", "mv", "cp", "curl", "bash", "sh", "zsh", "go", "python3", "python",
+    "npm", "npx", "pnpm", "yarn", "bun", "node", "docker", "touch", "mkdir", "chmod", "ls",
+    "cat", "head", "tail", "sed", "awk", "find", "grep", "rg", "fd", "jq", "tar", "zip", "unzip",
+    "flutter", "dart", "cargo", "rustc", "uv", "pip", "pip3", "pytest", "brew", "gh",
+    "xcodebuild", "xcrun", "pod", "fastlane", "adb", "gradle", "mvn", "kubectl", "helm",
+    "terraform", "sqlite3", "psql", "redis-cli", "rsync", "launchctl", "lsof", "ps", "kill",
+}
 
 
 def _keyboard(token):
