@@ -64,7 +64,7 @@ def transcript_turn_settled(
             return False
         kind = rec.get("type")
         r_status = rec.get("status")
-        if r_status in ("CANCELED", "FAILED") or kind == "ERROR_MESSAGE":
+        if r_status in ("CANCELED", "FAILED", "ERROR") or kind == "ERROR_MESSAGE":
             return True
         if kind == "PLANNER_RESPONSE" and r_status == "DONE" and not rec.get("tool_calls"):
             return True
@@ -288,7 +288,12 @@ def _compute_desired_runtime_state(data: dict, pane_id: str, status: dict, *, db
 
     if status.get("tool_confirmation_pending") is True or ag_state == "reviewing":
         return "waiting", ag_state or "permission"
-    if ag_state in ("error", "authenticating"):
+    if ag_state == "authenticating":
+        return "error", ag_state
+    turn = data.get("pane_to_agy_turn", {}).get(pane_id)
+    if isinstance(turn, dict) and turn.get("auto_retry_pending"):
+        return "working", cur_rt.get("detail") or "auto_retry"
+    if ag_state == "error":
         return "error", ag_state
     if agy_has_active_work(status, conv_id, db_path=db_path):
         detail = ag_state if ag_state in ("working", "tool_use") else "subagents"
@@ -296,7 +301,6 @@ def _compute_desired_runtime_state(data: dict, pane_id: str, status: dict, *, db
 
     # Foreground is idle and no background tasks/subagents are running:
     now = time.time()
-    turn = data.get("pane_to_agy_turn", {}).get(pane_id)
     pending = data.get("pane_to_pending", {}).get(pane_id)
     just_submitted = bool(
         cur == "working"

@@ -24,6 +24,36 @@ _TURN_MAP = "pane_to_agy_turn"
 _FOLLOWING_MAP = "pane_to_agy_following"
 _CONTINUATIONS = "pane_to_agy_continuations"
 _MIRROR_MAP = "pane_to_agy_mirror"
+_HOOK_ERROR_MAP = "pane_to_agy_hook_error"
+AUTO_RETRY_MAX = 3
+AUTO_RETRY_DELAY = 4.0
+AUTO_RETRY_SETTLE_DELAY = 3.0
+AUTO_RETRY_PROMPT = "Продолжай"
+HOOK_ERROR_TTL = 60.0
+_NON_RETRYABLE_ERROR_RE = re.compile(
+    r"PermissionDenied|PERMISSION_DENIED|\bHTTP\s*403\b|\bcode\s*403\b|\bstatus[:=\s]*40[0134]\b|"
+    r"Verify your account|Verification Required|Forbidden|Unauthorized|Bad Request|"
+    r"Unauthenticated|UNAUTHENTICATED|\bHTTP\s*401\b|\bcode\s*401\b|"
+    r"authenticating|вход в Google|Eligibility Check|Location blocked|invalid_grant|"
+    r"RESOURCE_EXHAUSTED|quota|\b429\b|rate.?limit|exhausted your capacity|too many requests|"
+    r"MAX_TOKEN_BUDGET_EXCEEDED|MAX_INVOCATIONS|"
+    r"INVALID_ARGUMENT|\bHTTP\s*400\b|\bcode\s*400\b|FAILED_PRECONDITION|"
+    r"NOT_FOUND|\bHTTP\s*404\b|\bcode\s*404\b|context length|prompt is too long|token limit|"
+    r"CANCELED|отменил этот запрос|Не удалось вставить запрос|открылась другая сессия",
+    re.I,
+)
+_TRANSIENT_NETWORK_ERROR_RE = re.compile(
+    r"Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|"
+    r"(?:\bHTTP\s*|\bcode\s*|\bstatus[:=\s]*)(?:500|502|503|504)\b|\bUNAVAILABLE\b|"
+    r"unexpected EOF|\bEOF\b|stream reading error|stream terminated|stream error|"
+    r"connection reset|connection refused|broken pipe|transport is closing|"
+    r"use of closed network connection|i/o timeout|TLS handshake timeout|"
+    r"connect(?:ion)?\s+timed?\s*out|read\s+timeout|request\s+timeout|gateway\s+timeout|"
+    r"client\.timeout|context deadline exceeded|DEADLINE_EXCEEDED|"
+    r"http2: client connection lost|server closed idle connection|GOAWAY|"
+    r"no such host|temporary failure in name resolution|remote error: tls",
+    re.I,
+)
 _TG_MARKER_RE = re.compile(r"(?:^|\n)" + re.escape(PROMPT_MARKER) + r" \[tg-message-id:\d+\] ")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _TUI_BORDER_RE = re.compile(r"[╭╰┌└]?[─━]{3,}[╮╯┐┘]?")
@@ -31,6 +61,76 @@ _TUI_ERROR_HEAD_RE = re.compile(r"^(?:⚠|✕|✗|✖|❌)\s*(.+)$")
 _TUI_ERROR_DETAIL_RE = re.compile(r"^\s+⎿\s*(.*)$")
 _TUI_FOOTER_HINTS = ("? for shortcuts", "esc to cancel", "↑/↓ navigate", "enter confirm", "enter select")
 _MAX_TERMINAL_ERROR_LEN = 800
+
+
+def is_transient_network_error(error_text: str) -> bool:
+    """Return True only for transient network/upstream failures safe to auto-continue."""
+    if not isinstance(error_text, str) or not error_text.strip():
+        return False
+    if _NON_RETRYABLE_ERROR_RE.search(error_text):
+        return False
+    return bool(_TRANSIENT_NETWORK_ERROR_RE.search(error_text))
+
+
+def record_hook_error(
+    pane: str,
+    error_text: str,
+    *,
+    reason: str = "ERROR",
+    conversation: str = "",
+    suppressed: bool = False,
+    transient: bool | None = None,
+) -> None:
+    """Store a Stop-hook error so pump() can react immediately without waiting for idle timeout."""
+    clean = (error_text or "").strip()
+    if not pane or not clean:
+        return
+    is_transient = (
+        bool(transient) if transient is not None
+        else (is_transient_network_error(clean) and reason == "ERROR")
+    )
+    entry = {
+        "error": clean,
+        "reason": reason,
+        "conversation_id": conversation,
+        "transient": is_transient,
+        "suppressed": bool(suppressed),
+        "ts": time.time(),
+    }
+
+    def change(data):
+        data.setdefault(_HOOK_ERROR_MAP, {})[pane] = entry
+
+    tg_sessions._with_lock(change)
+
+
+def _clear_hook_error(pane: str) -> None:
+    def change(data):
+        data.get(_HOOK_ERROR_MAP, {}).pop(pane, None)
+
+    tg_sessions._with_lock(change)
+
+
+def _peek_hook_error(data: dict, pane: str, conversation: str = "", *, min_ts: float = 0.0) -> dict | None:
+    entry = data.get(_HOOK_ERROR_MAP, {}).get(pane)
+    if not isinstance(entry, dict):
+        return None
+    ts = entry.get("ts")
+    if not isinstance(ts, (int, float)):
+        return None
+    now = time.time()
+    if now - ts > HOOK_ERROR_TTL or ts < min_ts:
+        return None
+    hook_conv = entry.get("conversation_id") or ""
+    if conversation and hook_conv and hook_conv != conversation:
+        return None
+    return entry
+
+
+def has_pending_auto_retry(pane: str) -> bool:
+    """Return True when the pane has a scheduled auto-retry waiting for an empty composer."""
+    turn = tg_sessions._load().get(_TURN_MAP, {}).get(pane)
+    return isinstance(turn, dict) and bool(turn.get("auto_retry_pending"))
 
 
 def extract_terminal_error(screen_text: str, message_id) -> str:
@@ -228,10 +328,14 @@ class NativeResponse:
     answer_step: int | None = None
 
 
-def _format_agy_error(result: NativeResponse, terminal_error_from_tui: str = "") -> str:
+def _format_agy_error(
+    result: NativeResponse,
+    terminal_error_from_tui: str = "",
+    hook_error_text: str = "",
+) -> str:
     if terminal_error_from_tui:
         return terminal_error_from_tui
-    detail = (result.terminal_error or "").strip()
+    detail = (result.terminal_error or "").strip() or (hook_error_text or "").strip()
     if detail:
         msg = f"⚠️ Antigravity завершил этот запрос с ошибкой: {detail}"
         if len(msg) > _MAX_TERMINAL_ERROR_LEN:
@@ -488,6 +592,7 @@ def _submit_next(pane, session, topic, conversation, working, can_submit, submit
     item = _claim(pane, session, topic, conversation, working=working)
     if not item:
         return
+    _clear_hook_error(pane)
     message_id = item["message_id"]
     result = submit(literal_prompt(item["text"], message_id))
     if result != "defer":
@@ -608,7 +713,232 @@ def _save_continuation(pane, session, topic, watch, replacement):
     return applied
 
 
-def _pump_continuation(pane, session, topic, conversation, ready_for_reply, watch, send, read_terminal_error=None):
+def _schedule_turn_auto_retry(
+    pane, session, topic, turn, result, error, *, auto_retry_max, auto_retry_delay,
+):
+    attempt = int(turn.get("auto_retry_count") or 0) + 1
+    next_after_step = max(
+        turn.get("after_input_step", -1),
+        result.input_step if type(result.input_step) is int else -1,
+        result.answer_step if type(result.answer_step) is int else -1,
+    )
+    seen_errors = list(turn.get("seen_tui_errors") or [])
+    if error and error not in seen_errors:
+        seen_errors = (seen_errors + [error])[-8:]
+    updated = _update(
+        pane, session, topic, turn,
+        auto_retry_pending=True,
+        auto_retry_at=time.time() + auto_retry_delay,
+        auto_retry_count=attempt,
+        auto_retry_after_step=next_after_step,
+        auto_retry_error=error[:200],
+        seen_tui_errors=seen_errors,
+        waiting_for_permission=False,
+    )
+    if updated:
+        _clear_hook_error(pane)
+        tg_sessions.save_runtime_state(
+            pane, "working", detail=f"auto_retry:{attempt}/{auto_retry_max}", error=error[:200],
+        )
+    return updated
+
+
+def _schedule_continuation_auto_retry(
+    pane, session, topic, watch, result, error, *, auto_retry_max, auto_retry_delay,
+):
+    attempt = int(watch.get("auto_retry_count") or 0) + 1
+    after_step = max(
+        watch.get("input_step") if type(watch.get("input_step")) is int else -1,
+        result.answer_step if type(result.answer_step) is int else -1,
+    )
+    scheduled = False
+
+    def change(data):
+        nonlocal scheduled
+        if not _owns(data, pane, session, topic):
+            return
+        if (data.get(_TURN_MAP, {}).get(pane)
+                or data.get(_FOLLOWING_MAP, {}).get(pane)
+                or data.get("pane_to_pending", {}).get(pane)):
+            return
+        watches = data.get(_CONTINUATIONS, {}).get(pane, [])
+        if watch not in watches:
+            return
+        watches.remove(watch)
+        if not watches:
+            data[_CONTINUATIONS].pop(pane, None)
+        data.setdefault(_TURN_MAP, {})[pane] = {
+            "message_id": watch["message_id"],
+            "input_hash": "",
+            "session": session,
+            "conversation": watch["conversation"],
+            "started_at": time.time(),
+            "positions": {},
+            "chunks_sent": 0,
+            "payload_length": 0,
+            "auto_retry_pending": True,
+            "auto_retry_at": time.time() + auto_retry_delay,
+            "auto_retry_count": attempt,
+            "auto_retry_after_step": after_step,
+            "auto_retry_error": error[:200],
+            "seen_tui_errors": [error] if error else [],
+            "origin_watch": watch,
+        }
+        scheduled = True
+
+    tg_sessions._with_lock(change)
+    if scheduled:
+        _clear_hook_error(pane)
+        tg_sessions.save_runtime_state(
+            pane, "working", detail=f"auto_retry:{attempt}/{auto_retry_max}", error=error[:200],
+        )
+    return scheduled
+
+
+def _drop_pending_auto_retry(pane, session, topic, turn, *, restore_watch: bool = False):
+    dropped = False
+
+    def change(data):
+        nonlocal dropped
+        turns = data.get(_TURN_MAP, {})
+        current = turns.get(pane)
+        if not _owns(data, pane, session, topic) or current != turn:
+            return
+        turns.pop(pane, None)
+        data.get(_HOOK_ERROR_MAP, {}).pop(pane, None)
+        repeats = current.get("repeats") or []
+        if repeats and not restore_watch:
+            pending = data.setdefault("pane_to_pending", {}).setdefault(pane, [])
+            pending[:0] = repeats
+        if restore_watch and isinstance(current.get("origin_watch"), dict):
+            watches = data.setdefault(_CONTINUATIONS, {}).setdefault(pane, [])
+            if current["origin_watch"] not in watches:
+                watches.append(current["origin_watch"])
+        dropped = True
+
+    tg_sessions._with_lock(change)
+    return dropped
+
+
+def _handle_pending_auto_retry(
+    pane, session, topic, conversation, status, data, turn, *,
+    submit, send, can_submit, auto_retry_max,
+):
+    if turn.get("interrupted_by_user") or data.get("pane_to_pending", {}).get(pane):
+        _drop_pending_auto_retry(pane, session, topic, turn, restore_watch=False)
+        return
+    expected = turn.get("conversation") or ""
+    if expected and conversation and expected != conversation:
+        _drop_pending_auto_retry(pane, session, topic, turn, restore_watch=False)
+        _reply(
+            send, pane, topic, turn["message_id"],
+            "⚠️ В терминале Antigravity открылась другая сессия. Проверь исходный запрос.",
+        )
+        tg_sessions.save_runtime_state(pane, "error", detail="conversation_switched")
+        return
+    agent_state = status.get("agent_state")
+    if agent_state == "authenticating":
+        _drop_pending_auto_retry(pane, session, topic, turn, restore_watch=False)
+        _reply(
+            send, pane, topic, turn["message_id"],
+            "🔴 Antigravity требует вход в Google. Авторизуйся в терминале Mac и повтори запрос.",
+        )
+        tg_sessions.save_runtime_state(pane, "error", detail="authenticating")
+        return
+    hook_err = _peek_hook_error(data, pane, expected or conversation)
+    if hook_err and not hook_err.get("transient"):
+        _drop_pending_auto_retry(pane, session, topic, turn, restore_watch=False)
+        if hook_err.get("suppressed"):
+            msg = f"⚠️ Antigravity завершил этот запрос с ошибкой: {hook_err['error']}"
+            _reply(send, pane, topic, turn["message_id"], msg)
+        tg_sessions.save_runtime_state(
+            pane, "error", detail=hook_err.get("reason") or "delivery_error",
+            error=hook_err["error"][:200],
+        )
+        return
+    retry_at = turn.get("auto_retry_at")
+    if isinstance(retry_at, (int, float)) and time.time() < retry_at:
+        return
+    # Only after backoff elapsed, a live working state proves the CLI truly recovered on its own
+    # (ignoring out-of-order stale statusLine reports from right before the error).
+    if agent_state in ("working", "tool_use"):
+        if turn.get("origin_watch"):
+            _drop_pending_auto_retry(pane, session, topic, turn, restore_watch=True)
+        else:
+            prev_count = max(0, int(turn.get("auto_retry_count") or 1) - 1)
+            _update(
+                pane, session, topic, turn,
+                auto_retry_pending=False,
+                auto_retry_at=None,
+                auto_retry_after_step=None,
+                auto_retry_count=prev_count,
+            )
+        return
+    if not native_idle(status):
+        return
+    if not can_submit():
+        return
+    target_conv = expected or conversation
+    positions = {path.name: _path_position(path) for path in transcript_paths(target_conv)}
+    message_id = turn["message_id"]
+    prompt_text = literal_prompt(AUTO_RETRY_PROMPT, message_id)
+    payload = prompt_text.removeprefix(_prompt_marker(message_id))
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    attempt = int(turn.get("auto_retry_count") or 1)
+    previous_snapshot = dict(turn)
+    next_after_step = turn.get("auto_retry_after_step")
+    now = time.time()
+    updates = {
+        "input_hash": digest,
+        "payload_length": len(payload),
+        "positions": positions,
+        "conversation": target_conv,
+        "started_at": now,
+        "auto_retry_sent_at": now,
+        "chunks_sent": 0,
+        "input_confirmed": False,
+        "confirmed_idle_since": None,
+        "confirmed_idle_stale": False,
+        "unconfirmed_idle_since": None,
+        "input_notice_sent": False,
+        "waiting_for_permission": False,
+        "auto_retry_pending": False,
+        "auto_retry_at": None,
+        "auto_retry_after_step": None,
+        "origin_watch": None,
+    }
+    if type(next_after_step) is int and next_after_step >= 0:
+        updates["after_input_step"] = next_after_step
+    if not _update(pane, session, topic, turn, **updates):
+        return
+    res = submit(prompt_text)
+    if res != "defer":
+        tg_sessions.save_reply_to(pane, message_id)
+    if res == "defer":
+        def restore(d):
+            if _owns(d, pane, session, topic) and d.get(_TURN_MAP, {}).get(pane) == turn:
+                d[_TURN_MAP][pane] = previous_snapshot
+        tg_sessions._with_lock(restore)
+        return
+    if res == "not_pasted":
+        _update(pane, session, topic, turn, submit_failed=True)
+        return
+    _clear_hook_error(pane)
+    if res:
+        tg_sessions.save_runtime_state(
+            pane, "working", detail=f"auto_retry:{attempt}/{auto_retry_max}",
+        )
+        _reply(
+            send, pane, topic, message_id,
+            f"🔄 Обрыв связи в Antigravity — отправил «{AUTO_RETRY_PROMPT}» ({attempt}/{auto_retry_max})",
+        )
+
+
+def _pump_continuation(
+    pane, session, topic, conversation, ready_for_reply, watch, send,
+    read_terminal_error=None, *, auto_retry_max=AUTO_RETRY_MAX,
+    auto_retry_delay=AUTO_RETRY_DELAY, hook_err=None,
+):
     if watch["session"] != session or watch["topic"] != topic:
         return
     pending = watch.get("pending_reply")
@@ -623,16 +953,42 @@ def _pump_continuation(pane, session, topic, conversation, ready_for_reply, watc
         step_regressed = (
             result.answer_step is not None and last_step is not None and result.answer_step < last_step
         )
+        answer_digest = hashlib.sha256(result.answer.encode()).hexdigest() if result.answer else ""
+        has_new_answer = bool(result.answer) and (answer_digest not in watch["sent_hashes"]) and not step_regressed
         is_error = False
-        payload_text = result.answer
-        if not payload_text and result.terminal_status in ("FAILED", "ERROR") and not step_regressed:
+        payload_text = result.answer if has_new_answer else ""
+        hook_transient = False
+        if not has_new_answer and result.terminal_status in ("FAILED", "ERROR") and not step_regressed:
             tui_err = (
                 read_terminal_error(watch["message_id"])
                 if read_terminal_error is not None and not switched and not result.closed
                 else ""
             )
-            payload_text = _format_agy_error(result, tui_err)
+            hook_text = hook_err["error"] if (hook_err and not switched and not result.closed) else ""
+            payload_text = _format_agy_error(result, tui_err, hook_text)
+            hook_transient = bool(hook_err and hook_err.get("transient"))
             is_error = True
+        elif (not has_new_answer and hook_err and hook_err.get("transient")
+              and not switched and not result.closed and ready_for_reply and not step_regressed):
+            tui_err = (
+                read_terminal_error(watch["message_id"])
+                if read_terminal_error is not None
+                else ""
+            )
+            payload_text = tui_err or f"⚠️ Antigravity завершил этот запрос с ошибкой: {hook_err['error']}"
+            hook_transient = True
+            is_error = True
+        if is_error and hook_err is not None:
+            _clear_hook_error(pane)
+        if (is_error and auto_retry_max > 0
+                and (is_transient_network_error(payload_text) or hook_transient)
+                and not switched and not result.closed
+                and int(watch.get("auto_retry_count") or 0) < auto_retry_max):
+            if _schedule_continuation_auto_retry(
+                pane, session, topic, watch, result, payload_text,
+                auto_retry_max=auto_retry_max, auto_retry_delay=auto_retry_delay,
+            ):
+                return
         digest = hashlib.sha256(payload_text.encode()).hexdigest() if payload_text else ""
         if not payload_text or digest in watch["sent_hashes"] or step_regressed:
             if result.closed:
@@ -947,7 +1303,7 @@ def poll_closed_pane(pane, session, topic, *, send):
     if not _owns(data, pane, session, topic):
         return
     for watch in data.get(_CONTINUATIONS, {}).get(pane, []):
-        _pump_continuation(pane, session, topic, watch["conversation"], True, watch, send)
+        _pump_continuation(pane, session, topic, watch["conversation"], True, watch, send, auto_retry_max=0)
     mirror = data.get(_MIRROR_MAP, {}).get(pane)
     if mirror and mirror.get("session") == session and mirror.get("topic") == topic:
         _pump_terminal_mirror(pane, session, topic, mirror.get("conversation", ""), True, send)
@@ -956,7 +1312,11 @@ def poll_closed_pane(pane, session, topic, *, send):
         _send_final(pane, session, topic, turn, send)
 
 
-def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True, read_terminal_error=None):
+def pump(
+    pane, session, topic, status, *, submit, send, can_submit=lambda: True,
+    read_terminal_error=None, auto_retry_max=AUTO_RETRY_MAX,
+    auto_retry_delay=AUTO_RETRY_DELAY,
+):
     """Advance one turn, without ever replaying a claimed terminal submission."""
     data = tg_sessions._load()
     state = data.get("pane_to_startup", {}).get(pane, {})
@@ -972,6 +1332,11 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True,
     ready_for_reply = idle or (
         status.get("agent_state") == "reviewing" and status.get("tool_confirmation_pending") is False
     )
+    if (turn and turn.get("session") == session and turn.get("auto_retry_pending")
+            and (data.get("pane_to_pending", {}).get(pane) or turn.get("interrupted_by_user"))):
+        _drop_pending_auto_retry(pane, session, topic, turn, restore_watch=False)
+        data = tg_sessions._load()
+        turn = data.get(_TURN_MAP, {}).get(pane)
     if (native_accepts_input(status) and data.get("pane_to_pending", {}).get(pane)
             and (not turn or not idle or turn.get("input_notice_sent") or turn.get("confirmed_idle_stale"))):
         _submit_next(pane, session, topic, conversation, not idle, can_submit, submit)
@@ -979,14 +1344,36 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True,
             data = tg_sessions._load()
             turn = data.get(_TURN_MAP, {}).get(pane)
     for watch in data.get(_CONTINUATIONS, {}).get(pane, []):
+        fresh = tg_sessions._load()
+        cont_hook_err = (
+            _peek_hook_error(fresh, pane, conversation)
+            if not fresh.get(_TURN_MAP, {}).get(pane) and watch.get("conversation") == conversation
+            else None
+        )
         _pump_continuation(
             pane, session, topic, conversation, ready_for_reply, watch, send,
             read_terminal_error=read_terminal_error,
+            auto_retry_max=auto_retry_max, auto_retry_delay=auto_retry_delay,
+            hook_err=cont_hook_err,
         )
+    if not turn:
+        fresh = tg_sessions._load()
+        candidate = fresh.get(_TURN_MAP, {}).get(pane)
+        if isinstance(candidate, dict) and candidate.get("auto_retry_pending"):
+            data = fresh
+            turn = candidate
     _pump_terminal_mirror(pane, session, topic, conversation, ready_for_reply, send)
     if not turn:
         return
     if turn["session"] != session:
+        return
+
+    if turn.get("auto_retry_pending"):
+        _handle_pending_auto_retry(
+            pane, session, topic, conversation, status, data, turn,
+            submit=submit, send=send, can_submit=can_submit,
+            auto_retry_max=auto_retry_max,
+        )
         return
 
     if turn.get("pending_reply"):
@@ -1013,6 +1400,7 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True,
     settled = idle or result.closed
     terminal = settled or status.get("agent_state") == "error"
     if turn.get("interrupted_by_user"):
+        _clear_hook_error(pane)
         if (ready_for_reply or result.closed) and result.answer:
             pending_reply = {
                 "answer": result.answer, "group": list(result.group), "closed": result.closed,
@@ -1028,23 +1416,50 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True,
             _update(pane, session, topic, turn, observation=result)
             return
         return
+    hook_err = _peek_hook_error(
+        data, pane, expected or conversation,
+        min_ts=float(turn.get("started_at") or 0.0),
+    )
+    hook_transient = False
     if not error and terminal and result.terminal_status == "CANCELED":
         error = "⚠️ Antigravity отменил этот запрос."
     elif not error and terminal and result.terminal_status in ("FAILED", "ERROR"):
         tui_err = read_terminal_error(message_id) if read_terminal_error is not None else ""
-        error = _format_agy_error(result, tui_err)
+        if tui_err and tui_err in (turn.get("seen_tui_errors") or ()):
+            tui_err = ""
+        error = _format_agy_error(result, tui_err, hook_err["error"] if hook_err else "")
+        hook_transient = bool(hook_err and hook_err.get("transient"))
     elif not error and result.closed and not result.answer:
         error = "⚠️ Antigravity перешёл к следующему запросу без отдельного ответа на это сообщение."
     elif not error and status.get("agent_state") == "authenticating":
         error = "🔴 Antigravity требует вход в Google. Авторизуйся в терминале Mac и повтори запрос."
     elif (not error and (idle or status.get("agent_state") == "error")
+          and not result.answer and hook_err and hook_err.get("transient")):
+        tui_err = read_terminal_error(message_id) if read_terminal_error is not None else ""
+        if tui_err and tui_err in (turn.get("seen_tui_errors") or ()):
+            tui_err = ""
+        error = tui_err or f"⚠️ Antigravity завершил этот запрос с ошибкой: {hook_err['error']}"
+        hook_transient = True
+    elif (not error and (idle or status.get("agent_state") == "error")
           and not (result.group or turn.get("input_confirmed"))):
-        terminal_error = read_terminal_error(message_id) if read_terminal_error is not None else ""
+        retry_sent_at = turn.get("auto_retry_sent_at")
+        in_retry_settle = (
+            isinstance(retry_sent_at, (int, float))
+            and time.time() - retry_sent_at < AUTO_RETRY_SETTLE_DELAY
+        )
+        terminal_error = (
+            "" if in_retry_settle
+            else (read_terminal_error(message_id) if read_terminal_error is not None else "")
+        )
+        if terminal_error and terminal_error in (turn.get("seen_tui_errors") or ()):
+            terminal_error = ""
         if terminal_error:
             error = terminal_error
         elif status.get("agent_state") == "error":
             error = "⚠️ Antigravity сообщил об ошибке. Проверь запрос в терминале."
     if (ready_for_reply or result.closed) and result.answer and not error:
+        if hook_err is not None:
+            _clear_hook_error(pane)
         # Keep the exact answer and its native group until Telegram acknowledges
         # every chunk, even if the CLI has since switched to a different chat.
         pending_reply = {
@@ -1111,6 +1526,24 @@ def pump(pane, session, topic, status, *, submit, send, can_submit=lambda: True,
                 notice = "Gemini ещё не подтвердил получение сообщения. Мост продолжает ждать. Можно проверить поле ввода в терминале."
                 if _reply(send, pane, topic, message_id, notice):
                     _update(pane, session, topic, turn, input_notice_sent=True)
-    if error and _reply(send, pane, topic, message_id, error):
-        if _update(pane, session, topic, turn, observation=result):
-            tg_sessions.save_runtime_state(pane, "error", detail="delivery_error", error=error[:200])
+    if error:
+        if hook_err is not None:
+            _clear_hook_error(pane)
+        can_auto_retry = (
+            auto_retry_max > 0
+            and (is_transient_network_error(error) or hook_transient)
+            and not turn.get("submit_failed")
+            and not (expected and conversation and expected != conversation)
+            and not turn.get("interrupted_by_user")
+            and not following
+            and not data.get("pane_to_pending", {}).get(pane)
+            and int(turn.get("auto_retry_count") or 0) < auto_retry_max
+        )
+        if can_auto_retry and _schedule_turn_auto_retry(
+            pane, session, topic, turn, result, error,
+            auto_retry_max=auto_retry_max, auto_retry_delay=auto_retry_delay,
+        ):
+            return
+        if _reply(send, pane, topic, message_id, error):
+            if _update(pane, session, topic, turn, observation=result):
+                tg_sessions.save_runtime_state(pane, "error", detail="delivery_error", error=error[:200])

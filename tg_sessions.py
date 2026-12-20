@@ -447,7 +447,7 @@ def _cleanup_pane_dict(data, pane_id):
         "pane_to_reply", "pane_to_topic", "pane_to_effort", "pane_to_model",
         "pane_to_agent", "pane_to_session_id", "pane_to_codex_progress",
         "pane_to_agy_status", "pane_to_agy_status_ts", "pane_to_agy_permission", "pane_to_agy_turn",
-        "pane_to_agy_following", "pane_to_agy_continuations", "pane_to_agy_mirror", "pane_to_startup",
+        "pane_to_agy_following", "pane_to_agy_continuations", "pane_to_agy_mirror", "pane_to_agy_hook_error", "pane_to_startup",
         "pane_to_pending", "pane_to_title", "pane_to_draft_title",
         "pane_to_project", "pane_to_topic_name", "pane_to_header_msg",
         "pane_to_runtime_state", "pane_to_claude_status", "pane_to_claude_permission",

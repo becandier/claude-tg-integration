@@ -3795,7 +3795,9 @@ def _poll_native_agy(pane_id, state, topic_id):
             submit=submit, send=tg_send, can_submit=can_submit,
             read_terminal_error=lambda mid: _read_agy_terminal_error(pane_id, session, mid),
         )
-        if can_submit_checked and composer == "unavailable" and tg_sessions.pending_messages(pane_id):
+        if can_submit_checked and composer == "unavailable" and (
+            tg_sessions.pending_messages(pane_id) or tg_agy_delivery.has_pending_auto_retry(pane_id)
+        ):
             _dismiss_agy_feedback_survey(pane_id, state, status)
     _notify_agy_draft(pane_id, status_session, topic_id, can_submit_checked and composer == "draft")
     _notify_agy_unavailable(

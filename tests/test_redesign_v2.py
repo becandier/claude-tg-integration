@@ -261,6 +261,54 @@ class NativeCliHookTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn("Исчерпан лимит квоты Antigravity", sent[0][1])
 
+    def test_antigravity_stop_hook_defers_transient_network_error_to_bridge_auto_retry(self):
+        # Mark pane %22 as having an active bridge-managed turn.
+        def _seed_turn(d):
+            d.setdefault("pane_to_agy_turn", {})["%22"] = {"message_id": 500, "session": "s1"}
+        tg_sessions._with_lock(_seed_turn)
+        payload = {
+            "hookEventName": "Stop",
+            "terminationReason": "ERROR",
+            "error": 'generating and executing: request failed: Post "https://example": Bad Gateway',
+            "conversationId": "464cdc52-68d7-480b-b569-8df294336644",
+            "fullyIdle": True,
+        }
+        sent = []
+        with patch.dict(os.environ, {"TMUX_PANE": "%22"}), \
+                patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                patch("sys.stdout", io.StringIO()), \
+                patch.object(tg_agy_hook, "_send", side_effect=lambda tid, txt, **kw: sent.append((tid, txt))):
+            tg_agy_hook.main()
+
+        self.assertEqual(sent, [])
+        self.assertEqual(tg_sessions.get_runtime_state("%22")["state"], "working")
+        hook_err = tg_sessions._load().get("pane_to_agy_hook_error", {}).get("%22")
+        self.assertIsNotNone(hook_err)
+        self.assertTrue(hook_err["transient"])
+        self.assertTrue(hook_err["suppressed"])
+
+    def test_antigravity_stop_hook_still_alerts_immediately_on_verification_required(self):
+        def _seed_turn(d):
+            d.setdefault("pane_to_agy_turn", {})["%22"] = {"message_id": 501, "session": "s1"}
+        tg_sessions._with_lock(_seed_turn)
+        payload = {
+            "hookEventName": "Stop",
+            "terminationReason": "ERROR",
+            "error": "transport error (PermissionDenied, HTTP 403): Verify your account to continue.",
+            "conversationId": "464cdc52-68d7-480b-b569-8df294336644",
+            "fullyIdle": True,
+        }
+        sent = []
+        with patch.dict(os.environ, {"TMUX_PANE": "%22"}), \
+                patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                patch("sys.stdout", io.StringIO()), \
+                patch.object(tg_agy_hook, "_send", side_effect=lambda tid, txt, **kw: sent.append((tid, txt))):
+            tg_agy_hook.main()
+
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Verify your account", sent[0][1])
+        self.assertEqual(tg_sessions.get_runtime_state("%22")["state"], "error")
+
     def test_codex_event_inspector_detects_rate_limit_and_errors(self):
         alerted = set()
         state, msg = watcher._inspect_codex_event("%30", 900, {

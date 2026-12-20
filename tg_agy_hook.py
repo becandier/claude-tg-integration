@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from tg_claude_hook import sanitize_preview
 from tg_config import load_config
+import tg_agy_delivery
 import tg_agy_status
 import tg_http
 import tg_ipc
@@ -121,7 +122,7 @@ def main() -> int:
         # if a concurrent statusLine subprocess finished slightly out of order.
         def _heal_agy_status(d):
             st = d.get("pane_to_agy_status", {}).get(pane_id)
-            if isinstance(st, dict) and st.get("agent_state") in ("working", "tool_use"):
+            if isinstance(st, dict) and st.get("agent_state") in ("working", "tool_use", "error"):
                 st["agent_state"] = "idle"
                 st["tool_confirmation_pending"] = False
                 if fully_idle:
@@ -133,7 +134,35 @@ def main() -> int:
 
         if reason in ("ERROR", "MAX_TOKEN_BUDGET_EXCEEDED", "MAX_INVOCATIONS"):
             clean_err = sanitize_preview(err_raw, 340)
+            conv_id = str(payload.get("conversationId") or data.get("pane_to_session_id", {}).get(pane_id) or "")
             agy_status = data.get("pane_to_agy_status", {}).get(pane_id) or {}
+            turn = data.get("pane_to_agy_turn", {}).get(pane_id)
+            turn_managed = (
+                isinstance(turn, dict)
+                and not turn.get("pending_reply")
+                and (not conv_id or not turn.get("conversation") or turn.get("conversation") == conv_id)
+            )
+            cont_managed = any(
+                isinstance(w, dict)
+                and not w.get("pending_reply")
+                and (not conv_id or not w.get("conversation") or w.get("conversation") == conv_id)
+                for w in data.get("pane_to_agy_continuations", {}).get(pane_id, [])
+            )
+            managed_by_bridge = turn_managed or cont_managed
+            transient_retryable = (
+                reason == "ERROR"
+                and managed_by_bridge
+                and tg_agy_delivery.is_transient_network_error(err_raw)
+            )
+            if transient_retryable:
+                tg_agy_delivery.record_hook_error(
+                    pane_id, clean_err or err_raw[:340], reason=reason,
+                    conversation=conv_id, suppressed=True, transient=True,
+                )
+                tg_sessions.save_runtime_state(pane_id, "working", detail="auto_retry:pending", error=clean_err)
+                tg_ipc.notify_watcher("agy_stop", pane_id=pane_id, reason=reason, fully_idle=fully_idle)
+                sys.stdout.write("{}\n")
+                return 0
             if _QUOTA_RE.search(err_raw) or reason == "MAX_TOKEN_BUDGET_EXCEEDED":
                 title = "🔴 <b>Исчерпан лимит квоты Antigravity</b>"
                 hint = _quota_reset_hint(agy_status)
@@ -144,6 +173,11 @@ def main() -> int:
                 title = "🔴 <b>Ошибка выполнения в Antigravity</b>"
                 hint = ""
             body = title + (f"\n<code>{html.escape(clean_err)}</code>" if clean_err else "") + hint
+            if managed_by_bridge and clean_err:
+                tg_agy_delivery.record_hook_error(
+                    pane_id, clean_err, reason=reason,
+                    conversation=conv_id, suppressed=False, transient=False,
+                )
             tg_sessions.save_runtime_state(pane_id, "error", detail=reason, error=clean_err)
             # Only send direct error alert if tg_agy_delivery doesn't already own an active turn that will report it,
             # OR attach rich detail so the user never gets a vague generic message.

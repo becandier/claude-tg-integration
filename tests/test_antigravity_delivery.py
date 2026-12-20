@@ -36,9 +36,10 @@ class NativeDeliveryTests(unittest.TestCase):
         self.status = {"session": SESSION, "conversation_id": CONVERSATION,
                        "agent_state": "idle", "tool_confirmation_pending": False}
 
-    def pump(self, **status):
+    def pump(self, *, auto_retry_max=delivery.AUTO_RETRY_MAX, auto_retry_delay=delivery.AUTO_RETRY_DELAY, **status):
         delivery.pump(PANE, SESSION, TOPIC, self.status | status,
-                      submit=self.submit, send=self.send)
+                      submit=self.submit, send=self.send,
+                      auto_retry_max=auto_retry_max, auto_retry_delay=auto_retry_delay)
 
     def append(self, kind, content, status="DONE", **fields):
         source = "USER_EXPLICIT" if kind == "USER_INPUT" else "MODEL"
@@ -796,12 +797,13 @@ class NativeDeliveryTests(unittest.TestCase):
         self.pump(agent_state="working")
         self.send.assert_not_called()
 
-        # Once idle, error is forwarded (preferring TUI details when available), turn closes,
-        # runtime_state becomes error, and a subsequent Telegram message is submitted without deadlock.
+        # Once idle (with auto-retry disabled), error is forwarded (preferring TUI details when available),
+        # turn closes, runtime_state becomes error, and a subsequent Telegram message is submitted without deadlock.
         read_err = Mock(return_value="⚠️ Antigravity (agent executor error: Bad Gateway): Error ID: abc-353")
         delivery.pump(
             PANE, SESSION, TOPIC, self.status,
             submit=self.submit, send=self.send, read_terminal_error=read_err,
+            auto_retry_max=0,
         )
         self.assertEqual(self.send.call_count, 1)
         self.assertIn("Bad Gateway", self.send.call_args.args[0])
@@ -831,7 +833,7 @@ class NativeDeliveryTests(unittest.TestCase):
         self.pump()
         self.send.assert_called_once_with("recovered cleanly", topic_id=TOPIC, reply_to=610, parse_mode="HTML")
 
-        # Without recovery and without TUI error text, transcript error detail is forwarded.
+        # Without recovery and without TUI error text (auto-retry disabled), transcript error detail is forwarded.
         tg_sessions.queue_message(PANE, "second", 611)
         self.pump()
         self.append("USER_INPUT", delivery.literal_prompt("second", 611), step_index=13)
@@ -840,7 +842,7 @@ class NativeDeliveryTests(unittest.TestCase):
                 "step_index": 14, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
                 "error": "API error (attempt 3): unexpected EOF",
             }) + "\n")
-        self.pump()
+        self.pump(auto_retry_max=0)
         self.assertEqual(self.send.call_args.kwargs["reply_to"], 611)
         self.assertIn("unexpected EOF", self.send.call_args.args[0])
         self.assertIn("ошибкой", self.send.call_args.args[0])
@@ -854,9 +856,10 @@ class NativeDeliveryTests(unittest.TestCase):
             delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err)
         # Immediately at idle, TUI error probe is still suppressed.
         read_err.assert_not_called()
-        # After CONFIRMED_IDLE_ERROR_DELAY, TUI error is probed and closes the stuck turn.
+        # After CONFIRMED_IDLE_ERROR_DELAY (auto-retry disabled), TUI error is probed and closes the stuck turn.
         with patch.object(delivery.time, "time", return_value=100.0 + delivery.CONFIRMED_IDLE_ERROR_DELAY):
-            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err)
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send,
+                          read_terminal_error=read_err, auto_retry_max=0)
         read_err.assert_called_once_with(620)
         self.assertIn("Bad Gateway", self.send.call_args.args[0])
         self.assertNotIn(PANE, tg_sessions._load().get("pane_to_agy_turn", {}))
@@ -887,9 +890,339 @@ class NativeDeliveryTests(unittest.TestCase):
         self.pump(agent_state="working")
         self.send.assert_not_called()
         delivery._continuation_in_file.cache_clear()
-        self.pump()
-        self.pump()
+        self.pump(auto_retry_max=0)
+        self.pump(auto_retry_max=0)
         self.assertEqual(self.send.call_count, 1)
         self.assertEqual(self.send.call_args.kwargs["reply_to"], 101)
         self.assertIn("Bad Gateway", self.send.call_args.args[0])
         self.assertEqual(tg_sessions._load()["pane_to_runtime_state"][PANE]["state"], "error")
+
+    def test_transient_network_error_classifier(self):
+        for transient in (
+            'generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Bad Gateway',
+            '⚠️ Antigravity (agent executor error: Bad Gateway): Error ID: 6864a674-428',
+            '⚠️ Antigravity завершил этот запрос с ошибкой: API error (attempt 1): request failed: unexpected EOF',
+            'stream reading error: connection reset by peer',
+            'HTTP 503 Service Unavailable',
+            'context deadline exceeded',
+        ):
+            self.assertTrue(delivery.is_transient_network_error(transient), transient)
+
+        for non_retryable in (
+            'generating and executing: transport error (PermissionDenied, HTTP 403): Verify your account to continue.',
+            '⚠️ Antigravity (Verification Required): Error ID: 6864a674-366',
+            'API error: 429 RESOURCE_EXHAUSTED: quota exceeded',
+            '⚠️ Antigravity (Eligibility Check): Location blocked',
+            '⚠️ Antigravity отменил этот запрос.',
+            'HTTP 400 INVALID_ARGUMENT: prompt is too long',
+            '403 Forbidden (timeout=30s)',
+            'tool execution timeout after 60s',
+            '⚠️ Antigravity (Internal bug): Error ID: 10264c86-502',
+            'MAX_INVOCATIONS',
+            '',
+        ):
+            self.assertFalse(delivery.is_transient_network_error(non_retryable), non_retryable)
+
+    def test_auto_retry_sends_continue_after_bad_gateway_and_delivers_answer(self):
+        tg_sessions.queue_message(PANE, "Подключил телефон. Делай что нужно.", 701)
+        with patch.object(delivery.time, "time", return_value=1000.0):
+            self.pump()
+        self.submit.assert_called_once_with(delivery.literal_prompt("Подключил телефон. Делай что нужно.", 701))
+
+        self.append("USER_INPUT", delivery.literal_prompt("Подключил телефон. Делай что нужно.", 701), step_index=426)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 427, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": 'API error (attempt 1): request failed: Post "https://example": Bad Gateway',
+            }) + "\n")
+
+        # First idle tick schedules auto-retry without sending red error or submitting immediately.
+        with patch.object(delivery.time, "time", return_value=1001.0):
+            self.pump()
+        self.send.assert_not_called()
+        self.assertEqual(self.submit.call_count, 1)
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+
+        # Before AUTO_RETRY_DELAY elapses, nothing is submitted yet.
+        with patch.object(delivery.time, "time", return_value=1003.0):
+            self.pump()
+        self.assertEqual(self.submit.call_count, 1)
+
+        # Once delay elapses and composer is empty, bridge submits "Продолжай" with original message_id.
+        with patch.object(delivery.time, "time", return_value=1001.0 + delivery.AUTO_RETRY_DELAY):
+            self.pump()
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args.args[0], delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 701))
+        self.assertFalse(delivery.has_pending_auto_retry(PANE))
+        self.assertEqual(self.send.call_count, 1)
+        self.assertIn("Продолжай", self.send.call_args.args[0])
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 701)
+
+        # Agent continues and finishes; answer is delivered in reply to original message 701.
+        self.append("USER_INPUT", delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 701), step_index=429)
+        self.append("PLANNER_RESPONSE", "Всё проверил и починил.", step_index=430)
+        with patch.object(delivery.time, "time", return_value=1010.0):
+            self.pump()
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args, ("Всё проверил и починил.",))
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 701)
+        self.assertNotIn(PANE, tg_sessions._load().get("pane_to_agy_turn", {}))
+
+    def test_auto_retry_stops_after_max_attempts_and_reports_error(self):
+        tg_sessions.queue_message(PANE, "запускай", 702)
+        now = 2000.0
+        with patch.object(delivery.time, "time", return_value=now):
+            self.pump(auto_retry_max=2, auto_retry_delay=2.0)
+        self.append("USER_INPUT", delivery.literal_prompt("запускай", 702), step_index=10)
+
+        step = 11
+        for attempt in (1, 2):
+            with self.transcript.open("a") as stream:
+                stream.write(json.dumps({
+                    "step_index": step, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                    "error": "API error: Bad Gateway",
+                }) + "\n")
+            step += 1
+            now += 1.0
+            with patch.object(delivery.time, "time", return_value=now):
+                self.pump(auto_retry_max=2, auto_retry_delay=2.0)
+            now += 2.0
+            with patch.object(delivery.time, "time", return_value=now):
+                self.pump(auto_retry_max=2, auto_retry_delay=2.0)
+            self.append("USER_INPUT", delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 702), step_index=step)
+            step += 1
+
+        # Third failure exceeds auto_retry_max=2 and forwards the error cleanly.
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": step, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error: Bad Gateway",
+            }) + "\n")
+        now += 1.0
+        with patch.object(delivery.time, "time", return_value=now):
+            self.pump(auto_retry_max=2, auto_retry_delay=2.0)
+        self.assertEqual(self.submit.call_count, 3)  # initial + 2 retries
+        self.assertIn("Bad Gateway", self.send.call_args.args[0])
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 702)
+        self.assertNotIn(PANE, tg_sessions._load().get("pane_to_agy_turn", {}))
+        self.assertEqual(tg_sessions._load()["pane_to_runtime_state"][PANE]["state"], "error")
+
+    def test_auto_retry_never_triggers_for_verification_or_quota_errors(self):
+        tg_sessions.queue_message(PANE, "пункт 1", 703)
+        self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("пункт 1", 703), step_index=20)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 21, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "transport error (PermissionDenied, HTTP 403): Verify your account to continue.",
+            }) + "\n")
+        self.pump()
+        self.assertEqual(self.submit.call_count, 1)
+        self.assertFalse(delivery.has_pending_auto_retry(PANE))
+        self.assertEqual(self.send.call_count, 1)
+        self.assertIn("Verify your account", self.send.call_args.args[0])
+        self.assertNotIn(PANE, tg_sessions._load().get("pane_to_agy_turn", {}))
+
+    def test_auto_retry_cancels_when_user_sends_new_message_during_backoff(self):
+        tg_sessions.queue_message(PANE, "старт", 704)
+        with patch.object(delivery.time, "time", return_value=3000.0):
+            self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("старт", 704), step_index=30)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 31, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error: unexpected EOF",
+            }) + "\n")
+        with patch.object(delivery.time, "time", return_value=3001.0):
+            self.pump()
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+
+        # User sends a fresh message before backoff completes: drop auto-retry and submit user's message.
+        tg_sessions.queue_message(PANE, "отмена, сделай иначе", 705)
+        with patch.object(delivery.time, "time", return_value=3002.0):
+            self.pump()
+        self.assertFalse(delivery.has_pending_auto_retry(PANE))
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args.args[0], delivery.literal_prompt("отмена, сделай иначе", 705))
+
+    def test_auto_retry_recovers_background_continuation_error(self):
+        self.start_continuation()
+        self.send.reset_mock()
+        self.submit.reset_mock()
+        self.append("SYSTEM_MESSAGE", "background task done", step_index=284)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 286, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error (attempt 1): request failed: unexpected EOF",
+            }) + "\n")
+        delivery._continuation_in_file.cache_clear()
+        with patch.object(delivery.time, "time", return_value=4000.0):
+            self.pump()
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+        self.send.assert_not_called()
+
+        with patch.object(delivery.time, "time", return_value=4000.0 + delivery.AUTO_RETRY_DELAY):
+            self.pump()
+        self.submit.assert_called_once_with(delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 101))
+        self.assertEqual(self.send.call_count, 1)
+        self.assertIn("Продолжай", self.send.call_args.args[0])
+
+        self.append("USER_INPUT", delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 101), step_index=287)
+        self.append("PLANNER_RESPONSE", "Фоновая задача доделана.", step_index=288)
+        with patch.object(delivery.time, "time", return_value=4010.0):
+            self.pump()
+        self.assertEqual(self.send.call_args.args, ("Фоновая задача доделана.",))
+        self.assertEqual(self.send.call_args.kwargs["reply_to"], 101)
+
+    def test_hook_transient_error_triggers_immediate_auto_retry_without_idle_delay(self):
+        tg_sessions.queue_message(PANE, "проверь прод", 706)
+        with patch.object(delivery.time, "time", return_value=5000.0):
+            self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("проверь прод", 706), step_index=50)
+        # Stop hook records Bad Gateway even when no ERROR_MESSAGE was written to transcript.
+        with patch.object(delivery.time, "time", return_value=5001.0):
+            delivery.record_hook_error(
+                PANE,
+                'generating and executing: request failed: Post "https://example": Bad Gateway',
+                reason="ERROR", conversation=CONVERSATION, suppressed=True,
+            )
+            self.pump()
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+        with patch.object(delivery.time, "time", return_value=5001.0 + delivery.AUTO_RETRY_DELAY):
+            self.pump()
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.submit.call_args.args[0], delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 706))
+
+    def test_pending_auto_retry_cancels_if_non_transient_hook_error_arrives(self):
+        tg_sessions.queue_message(PANE, "пункт 1", 707)
+        with patch.object(delivery.time, "time", return_value=6000.0):
+            self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("пункт 1", 707), step_index=60)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 61, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error (attempt 1): unexpected EOF",
+            }) + "\n")
+        with patch.object(delivery.time, "time", return_value=6001.0):
+            self.pump()
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+
+        # Before backoff finishes, CLI hits PermissionDenied (Verify your account) and hook already alerted user.
+        with patch.object(delivery.time, "time", return_value=6002.0):
+            delivery.record_hook_error(
+                PANE,
+                "transport error (PermissionDenied, HTTP 403): Verify your account to continue.",
+                reason="ERROR", conversation=CONVERSATION, suppressed=False,
+            )
+            self.pump()
+        self.assertFalse(delivery.has_pending_auto_retry(PANE))
+        self.assertEqual(self.submit.call_count, 1)
+        self.assertEqual(tg_sessions._load()["pane_to_runtime_state"][PANE]["state"], "error")
+
+    def test_auto_retry_ignores_stale_tui_error_banner_after_sending_continue(self):
+        tg_sessions.queue_message(PANE, "делай", 708)
+        stale_banner = "⚠️ Antigravity (agent executor error: Bad Gateway): Error ID: abc-428"
+        read_err = Mock(return_value=stale_banner)
+        with patch.object(delivery.time, "time", return_value=7000.0):
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err)
+        self.append("USER_INPUT", delivery.literal_prompt("делай", 708), step_index=70)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 71, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error: Bad Gateway",
+            }) + "\n")
+        with patch.object(delivery.time, "time", return_value=7001.0):
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err, auto_retry_max=1)
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+
+        # Execute the only auto-retry attempt.
+        with patch.object(delivery.time, "time", return_value=7001.0 + delivery.AUTO_RETRY_DELAY):
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err, auto_retry_max=1)
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(self.send.call_count, 1)
+
+        # Immediately after sending "Продолжай" (before USER_INPUT appears in transcript) and even after settle,
+        # the stale banner with the same Error ID must NOT close the active retry turn.
+        for t in (7001.0 + delivery.AUTO_RETRY_DELAY + 0.5, 7001.0 + delivery.AUTO_RETRY_DELAY + 5.0):
+            with patch.object(delivery.time, "time", return_value=t):
+                delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err, auto_retry_max=1)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertIn(PANE, tg_sessions._load().get("pane_to_agy_turn", {}))
+
+        # When the retry succeeds, the answer is delivered cleanly.
+        self.append("USER_INPUT", delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 708), step_index=72)
+        self.append("PLANNER_RESPONSE", "Успешно продолжил.", step_index=73)
+        with patch.object(delivery.time, "time", return_value=7020.0):
+            delivery.pump(PANE, SESSION, TOPIC, self.status, submit=self.submit, send=self.send, read_terminal_error=read_err, auto_retry_max=1)
+        self.assertEqual(self.send.call_args.args, ("Успешно продолжил.",))
+
+    def test_continuation_hook_error_triggers_auto_retry_even_when_prior_answer_exists(self):
+        self.start_continuation()
+        self.send.reset_mock()
+        self.submit.reset_mock()
+        # No new ERROR_MESSAGE in transcript; only Stop hook reports transient Bad Gateway.
+        with patch.object(delivery.time, "time", return_value=8000.0):
+            delivery.record_hook_error(
+                PANE, "request failed: Bad Gateway",
+                reason="ERROR", conversation=CONVERSATION, suppressed=True, transient=True,
+            )
+            self.pump()
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+        with patch.object(delivery.time, "time", return_value=8000.0 + delivery.AUTO_RETRY_DELAY):
+            self.pump()
+        self.submit.assert_called_once_with(delivery.literal_prompt(delivery.AUTO_RETRY_PROMPT, 101))
+
+    def test_auto_retry_aborts_if_conversation_switches_before_submission(self):
+        tg_sessions.queue_message(PANE, "работаем", 709)
+        with patch.object(delivery.time, "time", return_value=9000.0):
+            self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("работаем", 709), step_index=80)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 81, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error: Bad Gateway",
+            }) + "\n")
+        with patch.object(delivery.time, "time", return_value=9001.0):
+            self.pump()
+        self.assertTrue(delivery.has_pending_auto_retry(PANE))
+
+        other_conv = "11111111-2222-3333-4444-555555555555"
+        with patch.object(delivery.time, "time", return_value=9001.0 + delivery.AUTO_RETRY_DELAY):
+            self.pump(conversation_id=other_conv)
+        self.assertEqual(self.submit.call_count, 1)  # never submitted to other_conv
+        self.assertFalse(delivery.has_pending_auto_retry(PANE))
+        self.assertIn("другая сессия", self.send.call_args.args[0])
+
+    def test_poll_closed_pane_delivers_transient_continuation_error_without_scheduling_retry(self):
+        self.start_continuation()
+        self.send.reset_mock()
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 286, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error: Bad Gateway",
+            }) + "\n")
+        delivery._continuation_in_file.cache_clear()
+        delivery.poll_closed_pane(PANE, SESSION, TOPIC, send=self.send)
+        self.assertFalse(delivery.has_pending_auto_retry(PANE))
+        self.assertEqual(self.send.call_count, 1)
+        self.assertIn("Bad Gateway", self.send.call_args.args[0])
+
+    def test_status_keeps_working_circle_during_pending_auto_retry(self):
+        tg_sessions.queue_message(PANE, "проверка", 710)
+        with patch.object(delivery.time, "time", return_value=10000.0):
+            self.pump()
+        self.append("USER_INPUT", delivery.literal_prompt("проверка", 710), step_index=90)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({
+                "step_index": 91, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "error": "API error: Bad Gateway",
+            }) + "\n")
+        with patch.object(delivery.time, "time", return_value=10001.0):
+            self.pump()
+        data = tg_sessions._load()
+        for ag_state in ("idle", "error"):
+            state, detail = delivery.tg_agy_status._compute_desired_runtime_state(
+                data, PANE, self.status | {"agent_state": ag_state},
+            )
+            self.assertEqual(state, "working")
+            self.assertIn("auto_retry", detail)
