@@ -1,4 +1,9 @@
+import io
+import os
+import tempfile
 import unittest
+import urllib.error
+from unittest.mock import patch
 
 import tg_reply_watcher as watcher
 
@@ -75,6 +80,111 @@ class DownloadLimitTests(unittest.TestCase):
             {"video": {"file_id": "v", "file_size": 48 * 1024 * 1024}}, 1
         )
         self.assertGreater(size, watcher.TG_DOWNLOAD_LIMIT)
+
+
+class TgDownloadRetryTests(unittest.TestCase):
+    def test_retries_transient_network_errors_and_writes_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "voice.oga")
+            calls = [
+                urllib.error.URLError(ConnectionResetError(54, "Connection reset by peer")),
+                TimeoutError("The handshake operation timed out"),
+                io.BytesIO(b"ogg-audio-bytes"),
+            ]
+            with patch.object(watcher, "tg_api", return_value={"ok": True, "result": {"file_path": "voice/a.oga"}}), \
+                    patch.object(watcher.urllib.request, "urlopen", side_effect=calls) as urlopen, \
+                    patch.object(watcher.time, "sleep") as sleep:
+                ok = watcher.tg_download_file("fid-1", dest)
+            self.assertTrue(ok)
+            self.assertEqual(urlopen.call_count, 3)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"ogg-audio-bytes")
+            self.assertFalse(os.path.exists(f"{dest}.part"))
+
+    def test_does_not_retry_4xx_http_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "voice.oga")
+            err = urllib.error.HTTPError("https://api.telegram.org", 404, "Not Found", {}, io.BytesIO(b""))
+            self.addCleanup(err.close)
+            with patch.object(watcher, "tg_api", return_value={"ok": True, "result": {"file_path": "voice/missing.oga"}}), \
+                    patch.object(watcher.urllib.request, "urlopen", side_effect=err) as urlopen, \
+                    patch.object(watcher.time, "sleep") as sleep:
+                ok = watcher.tg_download_file("fid-404", dest)
+            self.assertFalse(ok)
+            self.assertEqual(urlopen.call_count, 1)
+            sleep.assert_not_called()
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(f"{dest}.part"))
+
+    def test_gives_up_after_max_attempts_and_cleans_part_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "voice.oga")
+            with patch.object(watcher, "tg_api", return_value={"ok": True, "result": {"file_path": "voice/fail.oga"}}), \
+                    patch.object(watcher.urllib.request, "urlopen", side_effect=TimeoutError("timeout")) as urlopen, \
+                    patch.object(watcher.time, "sleep") as sleep:
+                ok = watcher.tg_download_file("fid-fail", dest, max_attempts=4)
+            self.assertFalse(ok)
+            self.assertEqual(urlopen.call_count, 4)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4])
+            self.assertFalse(os.path.exists(dest))
+            self.assertFalse(os.path.exists(f"{dest}.part"))
+
+    def test_safe_download_error_redacts_bot_token(self):
+        with patch.object(watcher, "BOT_TOKEN", "123456:SECRET_TOKEN"):
+            msg = watcher._safe_download_error(Exception("failed https://api.telegram.org/file/bot123456:SECRET_TOKEN/a"))
+        self.assertNotIn("SECRET_TOKEN", msg)
+        self.assertIn("***", msg)
+
+
+class VoiceFailureNotificationTests(unittest.TestCase):
+    def test_sync_voice_failure_reacts_and_notifies_topic(self):
+        update = {
+            "message": {
+                "chat": {"id": int(watcher.CHAT_ID)},
+                "from": {"id": int(watcher.USER_ID)},
+                "message_id": 50050,
+                "message_thread_id": 48056,
+                "voice": {"file_id": "voice-1"},
+            }
+        }
+        with patch.object(watcher, "transcribe_voice", return_value=None), \
+                patch.object(watcher, "tg_react") as react, \
+                patch.object(watcher, "tg_send") as send, \
+                patch.object(watcher, "_deliver_incoming_message") as deliver:
+            watcher._process_update(update, async_heavy=False)
+        deliver.assert_not_called()
+        self.assertEqual(react.call_args_list[0].args, (50050, watcher.REACTION_VOICE))
+        self.assertEqual(react.call_args_list[1].args, (50050, watcher.REACTION_REJECTED))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["topic_id"], 48056)
+        self.assertEqual(send.call_args.kwargs["reply_to"], 50050)
+
+    def test_async_voice_failure_reacts_and_notifies_topic(self):
+        update = {
+            "message": {
+                "chat": {"id": int(watcher.CHAT_ID)},
+                "from": {"id": int(watcher.USER_ID)},
+                "message_id": 50051,
+                "message_thread_id": 48056,
+                "voice": {"file_id": "voice-2"},
+            }
+        }
+        submitted = []
+        with patch.object(watcher, "transcribe_voice", return_value=None), \
+                patch.object(watcher, "tg_react") as react, \
+                patch.object(watcher, "tg_send") as send, \
+                patch.object(watcher, "_deliver_incoming_message") as deliver, \
+                patch.object(watcher._bg_pool, "submit", side_effect=lambda fn: submitted.append(fn)):
+            watcher._process_update(update, async_heavy=True)
+            self.assertEqual(len(submitted), 1)
+            submitted[0]()
+        deliver.assert_not_called()
+        self.assertEqual(react.call_args_list[0].args, (50051, watcher.REACTION_VOICE))
+        self.assertEqual(react.call_args_list[1].args, (50051, watcher.REACTION_REJECTED))
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs["topic_id"], 48056)
+        self.assertEqual(send.call_args.kwargs["reply_to"], 50051)
 
 
 if __name__ == "__main__":

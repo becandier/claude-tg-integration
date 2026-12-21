@@ -379,20 +379,63 @@ def tg_react(message_id, emoji=REACTION_ACK):
     return response
 
 
-def tg_download_file(file_id, dest_path):
-    """Скачивает файл из Telegram по file_id с жёстким таймаутом сокета."""
+def _safe_download_error(exc):
+    """Форматирует ошибку скачивания без риска утечки токена бота в лог."""
+    text = str(exc)
+    if BOT_TOKEN:
+        text = text.replace(BOT_TOKEN, "***")
+    return text
+
+
+def tg_download_file(file_id, dest_path, *, max_attempts=4):
+    """Скачивает файл из Telegram по file_id с ретраями и атомарной записью."""
     info = tg_api("getFile", {"file_id": file_id})
     if not info.get("ok"):
         return False
-    file_path = info["result"]["file_path"]
-    url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-    try:
-        with urllib.request.urlopen(url, timeout=30) as resp, open(dest_path, "wb") as out:
-            shutil.copyfileobj(resp, out)
-        return True
-    except Exception as e:
-        logger.error(f"[Download] {e}")
+    file_path = (info.get("result") or {}).get("file_path")
+    if not file_path:
         return False
+    url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+    attempts = max(1, int(max_attempts))
+    tmp_path = f"{dest_path}.part"
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as resp, open(tmp_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            os.replace(tmp_path, dest_path)
+            return True
+        except urllib.error.HTTPError as e:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            logger.error(f"[Download] (attempt {attempt + 1}/{attempts}): {_safe_download_error(e)}")
+            if 400 <= e.code < 500 and e.code != 429:
+                return False
+            if attempt < attempts - 1:
+                time.sleep(min(2 ** attempt, 8))
+        except Exception as e:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            logger.error(f"[Download] (attempt {attempt + 1}/{attempts}): {_safe_download_error(e)}")
+            if attempt < attempts - 1:
+                time.sleep(min(2 ** attempt, 8))
+    return False
+
+
+def _notify_voice_failed(msg):
+    """Сообщает пользователю в Telegram, что голосовое не удалось доставить."""
+    user_msg_id = msg.get("message_id")
+    topic_id = get_msg_topic(msg)
+    if user_msg_id:
+        tg_react(user_msg_id, REACTION_REJECTED)
+    tg_send(
+        "⚠️ Не удалось скачать или распознать голосовое (сбой сети). Продублируй, пожалуйста, текстом или заново.",
+        topic_id=topic_id,
+        reply_to=user_msg_id,
+    )
 
 
 def _safe_pane_id(pane_id):
@@ -6068,16 +6111,22 @@ def _process_update(update: dict, *, async_heavy: bool = True):
             tg_react(user_msg_id, REACTION_VOICE)
             if async_heavy:
                 def _voice_job():
-                    transcribed = transcribe_voice(file_id)
+                    try:
+                        transcribed = transcribe_voice(file_id)
+                    except Exception as e:
+                        logger.error(f"[Voice] Unhandled transcription error: {e}")
+                        transcribed = None
                     if transcribed:
                         _deliver_incoming_message(msg, transcribed, media_file_id, media_name, media_size, media_label)
                     else:
                         logger.info("Voice transcription failed, skipping")
+                        _notify_voice_failed(msg)
                 _bg_pool.submit(_voice_job)
                 return
             text = transcribe_voice(file_id)
             if not text:
                 logger.info("Voice transcription failed, skipping")
+                _notify_voice_failed(msg)
                 return
 
     if not text and media_file_id:
