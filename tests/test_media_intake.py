@@ -1,5 +1,7 @@
 import io
+import json
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -185,6 +187,148 @@ class VoiceFailureNotificationTests(unittest.TestCase):
         send.assert_called_once()
         self.assertEqual(send.call_args.kwargs["topic_id"], 48056)
         self.assertEqual(send.call_args.kwargs["reply_to"], 50051)
+
+
+class VoiceTranscriptEchoTests(unittest.TestCase):
+    def test_sync_voice_success_echoes_transcript_silently_before_delivery(self):
+        update = {
+            "message": {
+                "chat": {"id": int(watcher.CHAT_ID)},
+                "from": {"id": int(watcher.USER_ID)},
+                "message_id": 50060,
+                "message_thread_id": 48056,
+                "voice": {"file_id": "voice-ok"},
+            }
+        }
+        events = []
+        transcript = watcher.VoiceTranscript("проверь файл номер 2", provider="elevenlabs", fell_back=False)
+        with patch.object(watcher, "transcribe_voice", return_value=transcript), \
+                patch.object(watcher, "tg_react"), \
+                patch.object(watcher, "tg_send", side_effect=lambda *a, **kw: events.append(("send", a, kw))) as send, \
+                patch.object(watcher, "_deliver_incoming_message", side_effect=lambda *a, **kw: events.append(("deliver", a, kw))) as deliver:
+            watcher._process_update(update, async_heavy=False)
+        self.assertEqual([e[0] for e in events], ["send", "deliver"])
+        send.assert_called_once_with(
+            "🎙 проверь файл номер 2",
+            topic_id=48056,
+            reply_to=50060,
+            silent=True,
+        )
+        deliver.assert_called_once()
+        self.assertEqual(deliver.call_args.args[1], "проверь файл номер 2")
+
+    def test_async_voice_fallback_marks_whisper_and_continues_if_echo_fails(self):
+        update = {
+            "message": {
+                "chat": {"id": int(watcher.CHAT_ID)},
+                "from": {"id": int(watcher.USER_ID)},
+                "message_id": 50061,
+                "message_thread_id": 48056,
+                "voice": {"file_id": "voice-fb"},
+            }
+        }
+        submitted = []
+        transcript = watcher.VoiceTranscript("тест фоллбека", provider="whisper", fell_back=True)
+        with patch.object(watcher, "transcribe_voice", return_value=transcript), \
+                patch.object(watcher, "tg_react"), \
+                patch.object(watcher, "tg_send", side_effect=RuntimeError("tg blip")) as send, \
+                patch.object(watcher, "_deliver_incoming_message") as deliver, \
+                patch.object(watcher._bg_pool, "submit", side_effect=lambda fn: submitted.append(fn)):
+            watcher._process_update(update, async_heavy=True)
+            submitted[0]()
+        send.assert_called_once_with(
+            "🎙 (Whisper) тест фоллбека",
+            topic_id=48056,
+            reply_to=50061,
+            silent=True,
+        )
+        deliver.assert_called_once()
+        self.assertEqual(deliver.call_args.args[1], "тест фоллбека")
+
+
+class VoiceTranscriptionProviderTests(unittest.TestCase):
+    def _fake_download(self, _file_id, dest_path):
+        with open(dest_path, "wb") as f:
+            f.write(b"OggS-fake-audio")
+        return True
+
+    def test_uses_elevenlabs_first_without_running_whisper_or_needing_local_model(self):
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["key"] = req.get_header("Xi-api-key")
+            captured["content_type"] = req.get_header("Content-type")
+            captured["body"] = req.data
+            captured["timeout"] = timeout
+            return io.BytesIO(json.dumps({"text": "Привет из ElevenLabs"}).encode("utf-8"))
+
+        with patch.object(watcher, "ELEVENLABS_API_KEY", "sk_test_secret_123"), \
+                patch.object(watcher, "ELEVENLABS_STT_MODEL", "scribe_v2"), \
+                patch.object(watcher, "ELEVENLABS_STT_LANGUAGE", "ru"), \
+                patch.object(watcher, "WHISPER_MODEL", "/nonexistent/model.bin"), \
+                patch.object(watcher, "tg_download_file", side_effect=self._fake_download), \
+                patch.object(watcher.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                patch.object(watcher.subprocess, "run") as sub_run:
+            result = watcher.transcribe_voice("fid-el")
+
+        self.assertEqual(result, "Привет из ElevenLabs")
+        self.assertEqual(result.provider, "elevenlabs")
+        self.assertFalse(result.fell_back)
+        self.assertEqual(captured["url"], watcher.ELEVENLABS_STT_URL)
+        self.assertEqual(captured["key"], "sk_test_secret_123")
+        self.assertIn("multipart/form-data; boundary=", captured["content_type"])
+        self.assertIn(b'name="model_id"\r\n\r\nscribe_v2', captured["body"])
+        self.assertIn(b'name="language_code"\r\n\r\nru', captured["body"])
+        self.assertIn(b'name="tag_audio_events"\r\n\r\nfalse', captured["body"])
+        self.assertIn(b"OggS-fake-audio", captured["body"])
+        sub_run.assert_not_called()
+
+    def test_falls_back_to_whisper_when_elevenlabs_errors(self):
+        with tempfile.NamedTemporaryFile() as model_file:
+            err = urllib.error.HTTPError(
+                watcher.ELEVENLABS_STT_URL, 503, "Service Unavailable", {}, io.BytesIO(b"upstream down")
+            )
+            self.addCleanup(err.close)
+            sub_results = [
+                subprocess.CompletedProcess(["ffmpeg"], 0, stdout="", stderr=""),
+                subprocess.CompletedProcess(["whisper-cli"], 0, stdout="  текст из виспера \n", stderr=""),
+            ]
+            with patch.object(watcher, "ELEVENLABS_API_KEY", "sk_test_secret_123"), \
+                    patch.object(watcher, "WHISPER_MODEL", model_file.name), \
+                    patch.object(watcher, "tg_download_file", side_effect=self._fake_download), \
+                    patch.object(watcher.urllib.request, "urlopen", side_effect=err), \
+                    patch.object(watcher.subprocess, "run", side_effect=sub_results) as sub_run:
+                result = watcher.transcribe_voice("fid-fb")
+
+        self.assertEqual(result, "текст из виспера")
+        self.assertEqual(result.provider, "whisper")
+        self.assertTrue(result.fell_back)
+        self.assertEqual(sub_run.call_count, 2)
+
+    def test_uses_whisper_directly_when_elevenlabs_key_not_set(self):
+        with tempfile.NamedTemporaryFile() as model_file:
+            sub_results = [
+                subprocess.CompletedProcess(["ffmpeg"], 0, stdout="", stderr=""),
+                subprocess.CompletedProcess(["whisper-cli"], 0, stdout="локальный whisper", stderr=""),
+            ]
+            with patch.object(watcher, "ELEVENLABS_API_KEY", ""), \
+                    patch.object(watcher, "WHISPER_MODEL", model_file.name), \
+                    patch.object(watcher, "tg_download_file", side_effect=self._fake_download), \
+                    patch.object(watcher.urllib.request, "urlopen") as urlopen, \
+                    patch.object(watcher.subprocess, "run", side_effect=sub_results):
+                result = watcher.transcribe_voice("fid-local")
+
+        self.assertEqual(result, "локальный whisper")
+        self.assertEqual(result.provider, "whisper")
+        self.assertFalse(result.fell_back)
+        urlopen.assert_not_called()
+
+    def test_safe_error_redacts_elevenlabs_key(self):
+        with patch.object(watcher, "ELEVENLABS_API_KEY", "sk_super_secret_el"):
+            msg = watcher._safe_download_error(Exception("key=sk_super_secret_el rejected"))
+        self.assertNotIn("sk_super_secret_el", msg)
+        self.assertIn("***", msg)
 
 
 if __name__ == "__main__":

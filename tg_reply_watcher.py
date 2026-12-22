@@ -30,6 +30,7 @@ import mimetypes
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 
@@ -48,6 +49,18 @@ OFFSET_FILE = DEFAULT_OFFSET_FILE
 PID_FILE = "/tmp/claude_tg_watcher.pid"
 LOG_FILE = "/tmp/claude_tg_watcher.log"
 WHISPER_MODEL = os.path.expanduser("~/.claude/tg-integration/whisper-models/ggml-medium.bin")
+ELEVENLABS_API_KEY = (_cfg.get("ELEVENLABS_API_KEY") or os.environ.get("ELEVENLABS_API_KEY", "")).strip()
+ELEVENLABS_STT_MODEL = (_cfg.get("ELEVENLABS_STT_MODEL") or os.environ.get("ELEVENLABS_STT_MODEL", "scribe_v2")).strip() or "scribe_v2"
+ELEVENLABS_STT_LANGUAGE = (
+    _cfg.get("ELEVENLABS_STT_LANGUAGE")
+    if "ELEVENLABS_STT_LANGUAGE" in _cfg
+    else os.environ.get("ELEVENLABS_STT_LANGUAGE", "ru")
+).strip()
+try:
+    ELEVENLABS_STT_TIMEOUT = max(5, int(_cfg.get("ELEVENLABS_STT_TIMEOUT") or os.environ.get("ELEVENLABS_STT_TIMEOUT", "30")))
+except ValueError:
+    ELEVENLABS_STT_TIMEOUT = 30
+ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text"
 PROJECTS_ROOT = os.path.expanduser("~/projects")
 TERMINAL_MODE = _cfg.get("TERMINAL_MODE", "window")
 TERMINAL_APP = _cfg.get("TERMINAL_APP", "iterm")
@@ -380,10 +393,12 @@ def tg_react(message_id, emoji=REACTION_ACK):
 
 
 def _safe_download_error(exc):
-    """Форматирует ошибку скачивания без риска утечки токена бота в лог."""
+    """Форматирует ошибку без риска утечки токенов в лог."""
     text = str(exc)
     if BOT_TOKEN:
         text = text.replace(BOT_TOKEN, "***")
+    if ELEVENLABS_API_KEY:
+        text = text.replace(ELEVENLABS_API_KEY, "***")
     return text
 
 
@@ -436,6 +451,22 @@ def _notify_voice_failed(msg):
         topic_id=topic_id,
         reply_to=user_msg_id,
     )
+
+
+def _send_voice_transcript(msg, transcribed):
+    """Отправляет пользователю расшифровку голосового реплаем (тихо, для проверки и поиска)."""
+    text = str(transcribed or "").strip()
+    if not text:
+        return
+    user_msg_id = msg.get("message_id")
+    topic_id = get_msg_topic(msg)
+    prefix = "🎙 (Whisper) " if getattr(transcribed, "fell_back", False) else "🎙 "
+    full_text = f"{prefix}{text}"
+    try:
+        for chunk in _text_chunks(full_text, 4096):
+            tg_send(chunk, topic_id=topic_id, reply_to=user_msg_id, silent=True)
+    except Exception as e:
+        logger.warning(f"[Voice] Failed to echo transcript: {_safe_download_error(e)}")
 
 
 def _safe_pane_id(pane_id):
@@ -523,10 +554,121 @@ def cleanup_media(pane_id=None):
             logger.info("[Media] Cleaned all media")
 
 
-def transcribe_voice(file_id):
-    """Скачивает голосовое, конвертирует в WAV, распознаёт через whisper-cpp."""
+class VoiceTranscript(str):
+    """Распознанный текст голосового с метаданными провайдера (совместим со str)."""
+
+    def __new__(cls, text, *, provider="whisper", fell_back=False):
+        obj = super().__new__(cls, text)
+        obj.provider = provider
+        obj.fell_back = fell_back
+        return obj
+
+
+def _build_multipart_form(fields, file_field, filename, content_type, data):
+    """Собирает тело multipart/form-data на stdlib."""
+    boundary = f"----tgvoice{uuid.uuid4().hex}"
+    parts = []
+    for name, value in fields:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+    parts.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+        + data
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return boundary, b"".join(parts)
+
+
+def _transcribe_elevenlabs(oga_path):
+    """Распознаёт голосовое через ElevenLabs Speech-to-Text API (Scribe)."""
+    if not ELEVENLABS_API_KEY:
+        return None
+    try:
+        with open(oga_path, "rb") as f:
+            audio_bytes = f.read()
+        fields = [
+            ("model_id", ELEVENLABS_STT_MODEL),
+            ("tag_audio_events", "false"),
+        ]
+        if ELEVENLABS_STT_LANGUAGE:
+            fields.append(("language_code", ELEVENLABS_STT_LANGUAGE))
+        boundary, body = _build_multipart_form(
+            fields, "file", "voice.ogg", "audio/ogg", audio_bytes
+        )
+        req = urllib.request.Request(
+            ELEVENLABS_STT_URL,
+            data=body,
+            headers={
+                "xi-api-key": ELEVENLABS_API_KEY,
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=ELEVENLABS_STT_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+        text = (payload.get("text") or "").strip() if isinstance(payload, dict) else ""
+        if not text:
+            logger.warning("[Voice/ElevenLabs] Empty transcript returned")
+            return None
+        return text
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            pass
+        logger.warning(f"[Voice/ElevenLabs] HTTP {e.code}: {_safe_download_error(detail)}")
+        return None
+    except Exception as e:
+        logger.warning(f"[Voice/ElevenLabs] {_safe_download_error(e)}")
+        return None
+
+
+def _transcribe_whisper(oga_path, wav_path):
+    """Конвертирует голосовое в WAV и распознаёт локально через whisper-cpp."""
     if not os.path.exists(WHISPER_MODEL):
-        logger.warning("Whisper model not found, skipping voice")
+        logger.warning("Whisper model not found, skipping local whisper")
+        return None
+
+    # Конвертируем в WAV 16kHz mono (формат whisper-cpp)
+    result = subprocess.run(
+        ["ffmpeg", "-y", "-i", oga_path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav_path],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode != 0:
+        logger.error(f"[ffmpeg] {result.stderr[:200]}")
+        return None
+
+    # Распознаём через whisper-cli
+    result = subprocess.run(
+        ["whisper-cli", "-m", WHISPER_MODEL, "-l", "ru", "-np", "-nt", "-f", wav_path],
+        capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode != 0:
+        logger.error(f"[whisper] {result.stderr[:200]}")
+        return None
+
+    text = result.stdout.strip()
+    return text if text else None
+
+
+def transcribe_voice(file_id):
+    """Скачивает голосовое и распознаёт: сначала ElevenLabs (если задан ключ), при ошибке — whisper-cpp."""
+    has_elevenlabs = bool(ELEVENLABS_API_KEY)
+    has_whisper = os.path.exists(WHISPER_MODEL)
+    if not has_elevenlabs and not has_whisper:
+        logger.warning("Neither ElevenLabs API key nor Whisper model is available, skipping voice")
         return None
 
     tmp_dir = tempfile.mkdtemp(prefix="claude_voice_")
@@ -537,33 +679,26 @@ def transcribe_voice(file_id):
         if not tg_download_file(file_id, oga_path):
             return None
 
-        # Конвертируем в WAV 16kHz mono (формат whisper-cpp)
-        result = subprocess.run(
-            ["ffmpeg", "-y", "-i", oga_path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav_path],
-            capture_output=True, text=True, timeout=30,
-        )
-        if result.returncode != 0:
-            logger.error(f"[ffmpeg] {result.stderr[:200]}")
-            return None
+        fell_back = False
+        if has_elevenlabs:
+            text = _transcribe_elevenlabs(oga_path)
+            if text:
+                logger.info(f"[Voice] Transcribed (elevenlabs): {text[:100]}")
+                return VoiceTranscript(text, provider="elevenlabs", fell_back=False)
+            fell_back = True
+            logger.warning("[Voice] ElevenLabs failed, falling back to local Whisper")
 
-        # Распознаём через whisper-cli
-        result = subprocess.run(
-            ["whisper-cli", "-m", WHISPER_MODEL, "-l", "ru", "-np", "-nt", "-f", wav_path],
-            capture_output=True, text=True, timeout=120,
-        )
-        if result.returncode != 0:
-            logger.error(f"[whisper] {result.stderr[:200]}")
-            return None
-
-        text = result.stdout.strip()
+        text = _transcribe_whisper(oga_path, wav_path)
         if text:
-            logger.info(f"[Voice] Transcribed: {text[:100]}")
-        return text if text else None
+            tag = "whisper/fallback" if fell_back else "whisper"
+            logger.info(f"[Voice] Transcribed ({tag}): {text[:100]}")
+            return VoiceTranscript(text, provider="whisper", fell_back=fell_back)
+        return None
     except subprocess.TimeoutExpired:
         logger.error("[Voice] Timeout during transcription")
         return None
     except Exception as e:
-        logger.error(f"[Voice] {e}")
+        logger.error(f"[Voice] {_safe_download_error(e)}")
         return None
     finally:
         for f in (oga_path, wav_path):
@@ -6117,6 +6252,7 @@ def _process_update(update: dict, *, async_heavy: bool = True):
                         logger.error(f"[Voice] Unhandled transcription error: {e}")
                         transcribed = None
                     if transcribed:
+                        _send_voice_transcript(msg, transcribed)
                         _deliver_incoming_message(msg, transcribed, media_file_id, media_name, media_size, media_label)
                     else:
                         logger.info("Voice transcription failed, skipping")
@@ -6128,6 +6264,7 @@ def _process_update(update: dict, *, async_heavy: bool = True):
                 logger.info("Voice transcription failed, skipping")
                 _notify_voice_failed(msg)
                 return
+            _send_voice_transcript(msg, text)
 
     if not text and media_file_id:
         text = msg.get("caption", "").strip()

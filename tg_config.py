@@ -13,7 +13,7 @@ def load_config(*, optional=False):
                 if line.startswith("#") or "=" not in line:
                     continue
                 key, _, value = line.partition("=")
-                config[key.strip()] = value.strip().strip('"')
+                config[key.strip()] = value.strip().strip('"').strip("'")
     except FileNotFoundError:
         if not optional:
             raise

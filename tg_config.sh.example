@@ -13,3 +13,8 @@ TERMINAL_APP="iterm"
 CLAUDE_LAUNCHER=""
 # При необходимости укажи абсолютный путь к защищённому launcher Antigravity.
 # ANTIGRAVITY_LAUNCHER="/Users/yourname/Library/Application Support/GeminiNetSwitch/bin/agy"
+# ElevenLabs Speech-to-Text (опционально; при ошибке или пустом ключе используется локальный whisper-cpp)
+# ELEVENLABS_API_KEY="YOUR_ELEVENLABS_API_KEY"
+# ELEVENLABS_STT_MODEL="scribe_v2"
+# ELEVENLABS_STT_LANGUAGE="ru"
+# ELEVENLABS_STT_TIMEOUT="30"
